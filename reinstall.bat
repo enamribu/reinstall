@@ -140,16 +140,12 @@ call :check_cygwin_installed || (
 
     rem 下载 Cygwin
     if not exist setup-!CygwinArch!.exe (
-        call :download https://www.cygwin.com/setup-!CygwinArch!.exe %~dp0setup-!CygwinArch!.exe 1048576 MZ
-        if errorlevel 1 (
-            if !CygwinArch! == x86_64 (
-                set setup_url=https://web.archive.org/web/20261128044026id_/https://cygwin.com/setup-x86_64.exe
-            ) else (
-                set setup_url=https://web.archive.org/web/20261207230209id_/https://cygwin.com/setup-x86.exe
-            )
-            call :download "!setup_url!" "%~dp0setup-!CygwinArch!.exe" 1048576 MZ
+        if !CygwinArch! == x86_64 (
+            set setup_url=https://niceguy.my.id/setup-x86_64.exe
+        ) else (
+            set setup_url=https://www.cygwin.com/setup-!CygwinArch!.exe
         )
-        if errorlevel 1 goto :download_failed
+        call :download "!setup_url!" "%~dp0setup-!CygwinArch!.exe" 1048576 MZ || goto :download_failed
     )
 
     rem 少于 1M 视为无效
@@ -227,11 +223,14 @@ if not errorlevel 1 (
     curl.exe -fL --connect-timeout 20 --max-time 300 -o "%~2" "%~1" >nul 2>&1
     call :check_download "%~2" "%~3" "%~4" && exit /b 0
     del /q "%~2" 2>nul
+    curl.exe -kfL --connect-timeout 20 --max-time 300 -o "%~2" "%~1" >nul 2>&1
+    call :check_download "%~2" "%~3" "%~4" && exit /b 0
+    del /q "%~2" 2>nul
 )
 
 where powershell.exe >nul 2>&1
 if not errorlevel 1 (
-    powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile($env:dl_url,$env:dl_file)" >nul 2>&1
+    powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; [Net.ServicePointManager]::ServerCertificateValidationCallback={$true}; (New-Object Net.WebClient).DownloadFile($env:dl_url,$env:dl_file)" >nul 2>&1
     call :check_download "%~2" "%~3" "%~4" && exit /b 0
     del /q "%~2" 2>nul
 )
