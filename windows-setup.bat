@@ -21,7 +21,19 @@ rem https://learn.microsoft.com/windows-hardware/manufacture/desktop/capture-and
 rem win8 pe 没有 powercfg
 powercfg /s SCHEME_MIN 2>nul
 
-rem 安装 SCSI 驱动
+rem 两个同样的驱动，PE 下只会使用先加载的那个
+rem https://learn.microsoft.com/troubleshoot/windows-client/setup-upgrade-and-drivers/limitations-dollar-sign-winpedriver-dollar-sign
+
+rem 因此先安装用户添加的 SCSI 驱动
+rem 可以用 forfiles /p X:\custom_drivers /m *.inf /c "cmd /c echo @path"
+rem 不可以用 for %%F in ("X:\custom_drivers\*\*.inf")
+if exist X:\custom_drivers\ (
+    for /f "delims=" %%F in ('dir /s /b "X:\custom_drivers\*.inf" 2^>nul') do (
+        call :drvload_if_scsi "%%~F"
+    )
+)
+
+rem 后安装脚本自动添加的 SCSI 驱动
 if exist X:\drivers\ (
     for /f "delims=" %%F in ('dir /s /b "X:\drivers\*.inf" 2^>nul') do (
         call :drvload_if_scsi "%%~F"
@@ -37,15 +49,6 @@ if exist X:\drivers\ (
     rem )
 )
 
-rem 安装自定义 SCSI 驱动
-rem 可以用 forfiles /p X:\custom_drivers /m *.inf /c "cmd /c echo @path"
-rem 不可以用 for %%F in ("X:\custom_drivers\*\*.inf")
-if exist X:\custom_drivers\ (
-    for /f "delims=" %%F in ('dir /s /b "X:\custom_drivers\*.inf" 2^>nul') do (
-        call :drvload_if_scsi "%%~F"
-    )
-)
-
 rem 等待加载分区
 call :sleep 5000
 echo rescan | diskpart
@@ -57,7 +60,7 @@ rem     set "ProductType=%%a"
 rem )
 
 rem 获取 installer 卷 id
-for /f "tokens=2" %%a in ('echo list vol ^| diskpart ^| find " installer "') do (
+for /f "tokens=2" %%a in ('echo list vol ^| diskpart ^| find /i " @installer_part_label@ "') do (
     set "VolIndex=%%a"
 )
 
@@ -129,14 +132,21 @@ exit /b 1
 del X:\disk.txt
 endlocal & set "DiskIndex=%DiskIndex%"
 
-rem 判断 efi 还是 bios
-rem 或者用 https://learn.microsoft.com/windows-hardware/manufacture/desktop/boot-to-uefi-mode-or-legacy-bios-mode
 rem pe 下没有 mountvol
-echo list vol | diskpart | find " efi " && (
-    set BootType=efi
-) || (
-    set BootType=bios
-)
+
+rem 判断 efi 还是 bios
+rem 实测 win7 注册表没有 PEFirmwareType
+rem 因此不能使用此方法
+rem https://learn.microsoft.com/windows-hardware/manufacture/desktop/boot-to-uefi-mode-or-legacy-bios-mode
+rem wpeutil UpdateBootInfo
+rem reg query HKLM\System\CurrentControlSet\Control /v PEFirmwareType | find "0x2" && (
+rem     set BootType=efi
+rem ) || (
+rem     set BootType=bios
+rem )
+
+rem 这个变量会被 trans.sh 修改为 efi 或 bios
+set BootType=@BootType@
 
 rem 这个变量会被 trans.sh 修改
 set is4kn=0

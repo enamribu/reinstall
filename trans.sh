@@ -10,7 +10,7 @@ set -eE
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0004
+SCRIPT_VERSION=8E7C1F52-D04A-4B61-9C3E-2F6A1B7D5E90
 
 TRUE=0
 FALSE=1
@@ -263,6 +263,11 @@ download_via_browser() {
     create_alpine_rootfs "$os_dir" true
     apk add --root "$os_dir" chromium-headless-shell npm
 
+    # 添加 swap
+    # 否则 512M 内存会报错 browserContext.newPage: Target crashed
+    local swapfile=$os_dir/swapfile
+    create_swap_if_ram_less_than 1024 "$swapfile"
+
     # 安装 playwright
     # shellcheck disable=SC2046
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
@@ -279,14 +284,31 @@ download_via_browser() {
     retry 5 chroot "$os_dir" node /work/download-via-browser.js "$url" "/work/download_file"
     cp "$os_dir/work/download_file" "$path"
 
+    # 删除 swap
+    if [ -f "$swapfile" ]; then
+        swapoff "$swapfile"
+        rm -f "$swapfile"
+    fi
+
     # 清理
     remove_alpine_rootfs "$os_dir"
+}
+
+get_daocloud_url() {
+    local url=$1
+    echo "https://files.m.daocloud.io/$(echo "$url" | sed -E 's,^https?://,,i')"
+}
+
+is_anubis() {
+    [ -f "$1" ] &&
+        head -c 10240 "$1" | grep -Fiq anubis
 }
 
 download() {
     local url=$1
     local path=$2
     local can_use_cn_mirror=${3:-false}
+    local grace=${4:-false}
 
     # 有ipv4地址无ipv4网关的情况下，aria2可能会用ipv4下载，而不是ipv6
     # axel 在 lightsail 上会占用大量cpu
@@ -331,36 +353,74 @@ download() {
         -O "1=$(basename "$path")" \
         -U curl/7.54.1
 
-    if ! aria2c "$url" "$@" &&
-        ! { $can_use_cn_mirror && is_in_china && is_any_ipv4_has_internet &&
-            url_cn=https://files.m.daocloud.io/$(echo "$url" | sed -E 's,^https?://,,i') &&
-            aria2c "$url_cn" "$@"; }; then
-        error_and_exit "Failed to download $url"
+    local download_success=false
+    local is_in_anubis_blacklist=false
+
+    # 直接下载
+    if aria2c "$url" "$@"; then
+        # 被挡住时，下载了 anubis html 页面
+        if is_anubis "$path"; then
+            # 完全屏蔽，例如华为云
+            if grep -iq 'Access Denied' "$path"; then
+                is_in_anubis_blacklist=true
+                warn "IP in anubis blacklist"
+            fi
+            rm -rf "$path"
+        else
+            download_success=true
+        fi
     fi
 
-    # opensuse 官方镜像支持 metalink
-    # aria2 无法重命名用 metalink 下载的文件
-    # 需用以下方法重命名
-    if head -c 1024 "$path" | grep -Fq 'urn:ietf:params:xml:ns:metalink'; then
-        real_file=$(tr -d '\n' <"$path" | sed -E 's|.*<file[[:space:]]+name="([^"]*)".*|\1|')
-        mv "$(dirname "$path")/$real_file" "$path"
+    # daocloud 镜像
+    if ! $download_success && $can_use_cn_mirror &&
+        aria2c "$(get_daocloud_url "$url")" "$@" &&
+        ! is_anubis "$path"; then
+        download_success=true
+    fi
+
+    if $download_success; then
+        # opensuse 官方镜像支持 metalink
+        # aria2 无法重命名用 metalink 下载的文件
+        # 需用以下方法重命名
+        if head -c 1024 "$path" | grep -Fq 'urn:ietf:params:xml:ns:metalink'; then
+            real_file=$(tr -d '\n' <"$path" | sed -E 's|.*<file[[:space:]]+name="([^"]*)".*|\1|')
+            mv "$(dirname "$path")/$real_file" "$path"
+        fi
+    else
+        rm -f "$path"
+        if $grace; then
+            if $is_in_anubis_blacklist; then
+                return 10
+            else
+                return 1
+            fi
+        else
+            error_and_exit "Failed to download $url"
+        fi
     fi
 }
 
 update_part() {
     sleep 1
     sync
+    sleep 1
+
+    # mkfs.ntfs 有坑，在同一秒 mkfs.ntfs 生成的 uuid 一样
+    # lsblk 也有坑，格式化后立即查看分区 uuid ，可能显示格式化前的 uuid
+    # mkfs.ntfs -f -F /dev/vda1; mkfs.ntfs -f -F /dev/vda2; lsblk -f; sleep 3; lsblk -f
 
     # partprobe
     # 有分区挂载中会报 Resource busy 错误
     if is_have_cmd partprobe; then
         partprobe /dev/$xda 2>/dev/null || true
+        sleep 1
     fi
 
     # partx
     # https://access.redhat.com/solutions/199573
     if is_have_cmd partx; then
         partx -u /dev/$xda
+        sleep 1
     fi
 
     # mdev
@@ -369,6 +429,7 @@ update_part() {
     # 因此要先停止 mdev 服务
     # 还要删除 /dev/$xda*?
     ensure_service_stopped mdev
+    sleep 1
     # 即使停止了 mdev，有时也会报 Directory not empty，因此添加 retry
     retry 5 rm -rf /dev/disk/*
 
@@ -376,6 +437,7 @@ update_part() {
     # modprobe: can't change directory to '/lib/modules': No such file or directory
     # 因此强制不显示上面的提示
     mdev -sf 2>/dev/null
+    sleep 1
     ensure_service_started mdev 2>/dev/null
     sleep 1
 }
@@ -414,13 +476,18 @@ setup_nginx() {
 
 setup_websocketd() {
     apk add websocketd
-    wget $confhome/logviewer.html -O /tmp/index.html
     apk add coreutils
+
+    mkdir -p /tmp/web
+    echo 'Wrong Path' >/tmp/web/index.html
+    # shellcheck disable=SC2154
+    wget $confhome/logviewer.html -O /tmp/web$web_path
 
     killall -q websocketd || true
     # websocketd 遇到 \n 才推送，因此要转换 \r 为 \n
-    websocketd --port "$web_port" --loglevel=fatal --staticdir=/tmp \
-        stdbuf -oL -eL sh -c "tail -fn+0 /reinstall.log | tr '\r' '\n' | grep -Fiv -e password -e token" &
+    websocketd --port "$web_port" --loglevel=fatal --staticdir=/tmp/web \
+        stdbuf -oL -eL \
+        sh -c "if [ \"\$PATH_INFO\" = \"$web_path\" ]; then tail -fn+0 /reinstall.log | tr '\r' '\n' | grep -Fiv -e password -e token; fi" &
 }
 
 get_approximate_ram_size() {
@@ -657,13 +724,6 @@ is_virt_contains() {
 }
 
 is_dmi_contains() {
-    # Manufacturer: Alibaba Cloud
-    # Manufacturer: Tencent Cloud
-    # Manufacturer: Huawei Cloud
-    # Asset Tag: OracleCloud.com
-    # Vendor: Amazon EC2
-    # Manufacturer: Amazon EC2
-    # Asset Tag: Amazon EC2
     cache_dmi_and_virt
     echo "$_dmi" | grep -Eiwq "$1"
 }
@@ -810,6 +870,18 @@ is_dhcpv6_or_slaac() {
     [ "$dhcpv6_or_slaac" = 1 ]
 }
 
+_should_add_ipv4_static_dns() {
+    get_netconf_to should_add_ipv4_static_dns
+    # shellcheck disable=SC2154
+    [ "$should_add_ipv4_static_dns" = 1 ]
+}
+
+_should_add_ipv6_static_dns() {
+    get_netconf_to should_add_ipv6_static_dns
+    # shellcheck disable=SC2154
+    [ "$should_add_ipv6_static_dns" = 1 ]
+}
+
 is_ipv4_has_internet() {
     get_netconf_to ipv4_has_internet
     # shellcheck disable=SC2154
@@ -874,15 +946,11 @@ is_dhcpv6() {
     # 部分系统开机需要等 DHCPv6 超时
     # 这种情况需要禁用 DHCPv6
     if [ "$dhcpv6" = 1 ] && ! ip -6 -o addr show scope global dev "$ethx" | grep -q .; then
-        echo 'DHCPv6 flag is on, but DHCPv6 is not working.'
+        echo 'DHCPv6 flag is on, but DHCPv6 is not working.' >&2
         return 1
     fi
 
     [ "$dhcpv6" = 1 ]
-}
-
-is_have_ipv6() {
-    is_slaac || is_dhcpv6 || is_staticv6
 }
 
 is_enable_other_flag() {
@@ -974,12 +1042,41 @@ is_need_change_rdp_port() {
     [ -n "$rdp_port" ] && ! [ "$rdp_port" = 3389 ]
 }
 
-is_need_manual_set_dnsv6() {
-    # 有没有可能是静态但是有 rdnss？
-    ! is_have_ipv6 && return $FALSE
-    is_dhcpv6 && return $FALSE
+should_add_ipv4_static_dns() {
+    # 无 ip 直接返回 FALSE
+    if ! { is_dhcpv4 || is_staticv4; }; then
+        return $FALSE
+    fi
+
+    # initrd-network 检测到需要手动设置 dns
+    if _should_add_ipv4_static_dns; then
+        return $TRUE
+    fi
+
+    # 正常情况
+    is_dhcpv4 && return $FALSE
+    is_staticv4 && return $TRUE
+}
+
+should_add_ipv6_static_dns() {
+    # 无 ip 直接返回 FALSE
+    if ! { is_slaac || is_dhcpv6 || is_staticv6; }; then
+        return $FALSE
+    fi
+
+    # initrd-network 检测到需要手动设置 dns
+    if _should_add_ipv6_static_dns; then
+        return $TRUE
+    fi
+
+    # 静态 ipv6 也可能有 rdnss？而且要配置客户端 dhcpv6 软件只获取 dns，目前没处理这种
     is_staticv6 && return $TRUE
-    is_slaac && ! is_enable_other_flag &&
+
+    # 有 slaac/dhcpv6 不代表有 rdnss 或 other flag，例如甲骨文
+
+    # dhcpv6 dns (other flag) 和 rdnss 都不能使用时才返回 $TRUE
+    { is_slaac || is_dhcpv6; } &&
+        ! is_enable_other_flag &&
         { ! is_have_rdnss || { is_have_rdnss && is_windows && ! is_windows_support_rdnss; }; }
 }
 
@@ -1123,8 +1220,13 @@ unix2dos() {
 insert_into_file() {
     local file=$1
     local location=$2
-    local regex_to_find=$3
-    shift 3
+    if [ "$location" = head ]; then
+        # shift 3 会报错
+        shift 2
+    else
+        local regex_to_find=$3
+        shift 3
+    fi
 
     if ! [ -f "$file" ]; then
         error_and_exit "File not found: $file"
@@ -1136,9 +1238,12 @@ insert_into_file() {
     fi
 
     if [ "$location" = head ]; then
+        local bak
         bak=$(mktemp)
-        cp $file $bak
-        cat - $bak >$file
+        if ! { cp "$file" "$bak" && cat - "$bak" >"$file"; }; then
+            error_and_exit "Failed to insert into file: $file"
+        fi
+        rm -f "$bak"
     else
         line_num=$(grep "$@" -n "$regex_to_find" "$file" | cut -d: -f1)
 
@@ -1149,6 +1254,10 @@ insert_into_file() {
 
         case "$location" in
         before) line_num=$((line_num - 1)) ;;
+        replace)
+            sed -i "${line_num}d" "$file"
+            line_num=$((line_num - 1))
+            ;;
         after) ;;
         *) return 1 ;;
         esac
@@ -1228,19 +1337,22 @@ EOF
         } >>$conf_file
 
         # ipv4
-        if is_dhcpv4; then
-            echo "iface $ethx inet dhcp" >>$conf_file
-
-        elif is_staticv4; then
-            get_netconf_to ipv4_addr
-            get_netconf_to ipv4_gateway
-            cat <<EOF >>$conf_file
+        if is_dhcpv4 || is_staticv4; then
+            # ip
+            if is_dhcpv4; then
+                echo "iface $ethx inet dhcp" >>$conf_file
+            elif is_staticv4; then
+                get_netconf_to ipv4_addr
+                get_netconf_to ipv4_gateway
+                cat <<EOF >>$conf_file
 iface $ethx inet static
     address $ipv4_addr
     gateway $ipv4_gateway
 EOF
+            fi
             # dns
-            if list=$(get_current_dns 4); then
+            if should_add_ipv4_static_dns &&
+                list=$(get_current_dns 4); then
                 for dns in $list; do
                     cat <<EOF >>$conf_file
     dns-nameservers $dns
@@ -1312,7 +1424,7 @@ EOF
         fi
         # dns
         # 有 ipv6 但需设置 dns 的情况
-        if is_need_manual_set_dnsv6; then
+        if should_add_ipv6_static_dns; then
             for dns in $(get_current_dns 6); do
                 cat <<EOF >>$conf_file
     dns-nameserver $dns
@@ -1402,6 +1514,10 @@ networking = {
   usePredictableInterfaceNames = false;
 EOF
 
+    if [ -n "$hostname" ]; then
+        echo "  hostName = \"$hostname\";" >>$conf_file
+    fi
+
     for ethx in $(get_eths); do
         # ipv4 使用 DHCP 时显式开启 useDHCP
         if is_dhcpv4; then
@@ -1452,7 +1568,7 @@ EOF
     # 全局 dns
     need_set_dns=false
     for ethx in $(get_eths); do
-        if is_staticv4 || is_staticv6 || is_need_manual_set_dnsv6; then
+        if should_add_ipv4_static_dns || should_add_ipv6_static_dns; then
             need_set_dns=true
             break
         fi
@@ -1548,7 +1664,7 @@ install_alpine() {
     if $hack_lowram; then
         # 预先加载需要的模块
         if rc-service -q modloop status; then
-            modules="ext4 vfat nls_utf8 nls_cp437"
+            modules="ext4 vfat nls_ascii nls_utf8 nls_cp437"
             for mod in $modules; do
                 modprobe $mod
             done
@@ -1565,7 +1681,7 @@ install_alpine() {
     # bios机器用 setup-disk 自动分区会有 boot 分区
     # 因此手动分区安装
     create_part
-    mount_part_basic_layout /os /os/boot/efi
+    mount_part_basic_layout /os /os/boot/efi ext4
 
     # 创建 swap
     if $hack_lowram; then
@@ -1599,11 +1715,16 @@ install_alpine() {
         rc-update add acpid
     fi
 
-    # 如果是 vm 就用 virt 内核
-    if is_virt; then
-        kernel_flavor="virt"
+    # 内核
+    # shellcheck disable=SC2154
+    if [ "$no_cloud_kernel" = 1 ]; then
+        kernel_flavor=lts
     else
-        kernel_flavor="lts"
+        if is_virt; then
+            kernel_flavor=virt
+        else
+            kernel_flavor=lts
+        fi
     fi
 
     # 重置为官方仓库配置
@@ -1679,11 +1800,25 @@ install_alpine() {
     chroot /os sed -i '/^slaac private/s/^/#/' /etc/dhcpcd.conf
     chroot /os sed -i '/^#slaac hwaddr/s/^#//' /etc/dhcpcd.conf
 
+    # 用户指定的主机名/DNS
+    apply_user_hostname /os
+    if [ -n "$user_dns" ]; then
+        apply_user_dns_for_dhcp_client /os
+        # busybox udhcpc 开机续租时会重写 resolv.conf，用 RESOLV_CONF="no" 禁止
+        mkdir -p /os/etc/udhcpc
+        grep -qx 'RESOLV_CONF="no"' /os/etc/udhcpc/udhcpc.conf 2>/dev/null ||
+            echo 'RESOLV_CONF="no"' >>/os/etc/udhcpc/udhcpc.conf
+        # 预置 resolv.conf，先删再写，避免它是软链接时写到安装环境
+        rm -f /os/etc/resolv.conf
+        for s in $user_dns; do
+            echo "nameserver $s" >>/os/etc/resolv.conf
+        done
+    fi
+
     # 安装其他部件
     chroot /os setup-keymap us us
-    chroot /os setup-timezone -i Asia/Shanghai
-    # 3.21 默认是 chrony
-    # 3.22 默认是 busybox ntp
+    chroot /os setup-timezone -i Etc/UTC
+    # 默认是 busybox ntp
     printf '\n' | chroot /os setup-ntp || true
 
     # 设置公钥
@@ -1691,20 +1826,6 @@ install_alpine() {
     if is_need_set_ssh_keys; then
         set_ssh_keys_and_del_password /os
     fi
-
-    # alpine 3.24+
-    # 要从 /etc/inittab 删除多余的 tty0
-    # 否则开机时 vnc 会有两个登录提示，一个是 tty0，一个是 tty1
-
-    # sed 找到 # enable login on alternative console 的行
-    # 用 N 读取下一行到当前空间
-    # 再匹配 \ntty0:
-    sed -i '
-/^# enable login on alternative console$/{
-    N
-    /\ntty0:/d
-}
-' /os/etc/inittab
 
     # 下载 fix-eth-name
     download "$confhome/fix-eth-name.sh" /os/fix-eth-name.sh
@@ -1717,8 +1838,12 @@ install_alpine() {
         chroot /os apk add frp
         # chroot rc-update add 默认添加到 sysinit
         # 但不加 chroot 默认添加到 default
-        chroot /os rc-update add frpc boot
-        cp -f /configs/frpc.* /os/etc/frp/
+        chroot /os rc-update add frpc default
+
+        # 固定为 toml
+        # 这样就不用在 /etc/init.d/frpc drop-in 修改 cfgfile
+        cp -f /configs/frpc.* /os/etc/frp/frpc.toml
+        chmod 600 /os/etc/frp/frpc.toml
     fi
 
     # setup-disk 会自动选择固件，但不包括微码？
@@ -1789,7 +1914,8 @@ install_nixos() {
     ram_per_thread=2048
 
     threads=$(get_build_threads $ram_per_thread)
-    swap_size=$(get_need_swap_size $ram_per_thread)
+    # 最少需要的总内存 = 1 个编译线程所需的内存 + Alpine Live OS 所需的内存 (512M)
+    swap_size=$(get_need_swap_size $((ram_per_thread + 512)))
 
     show_nixos_config() {
         echo
@@ -1873,9 +1999,9 @@ install_nixos() {
         fi
 
         # 备用方案
-        # 1. 从 https://mirror.nju.edu.cn/nix-channels/nixos-26.05/nixexprs.tar.xz 获取
-        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.05/pkgs/tools/package-management/nix/default.nix
-        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.05/nixos/modules/installer/tools/nix-fallback-paths.nix
+        # 1. 从 https://mirror.nju.edu.cn/nix-channels/nixos-26.11/nixexprs.tar.xz 获取
+        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.11/pkgs/tools/package-management/nix/default.nix
+        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.11/nixos/modules/installer/tools/nix-fallback-paths.nix
         # 2. 安装最新版 nix，添加 nixos channel 后获取
         #    nix eval -f '<nixpkgs>' --raw 'nixVersions.stable.version' --extra-experimental-features nix-command
 
@@ -2002,6 +2128,7 @@ $(
             fi
             if is_need_set_ssh_keys; then
                 echo 'settings.PasswordAuthentication = false;'
+                echo 'settings.KbdInteractiveAuthentication = false;'
             fi
             if [ "$username" = root ] && ! is_need_set_ssh_keys; then
                 echo 'settings.PermitRootLogin = "yes";'
@@ -2030,11 +2157,11 @@ $(cat /configs/frpc.* | add_space 4)
 EOF
             else
                 # 直接使用原始文件
-                (
-                    umask 077
-                    cp /configs/frpc.* /os/etc/nixos/
-                )
+                cp /configs/frpc.* /os/etc/nixos/
+                chmod 600 /os/etc/nixos/frpc.*
                 ext=$(basename /configs/frpc.* | awk -F. '{print $NF}')
+                # 默认已经开了 DynamicUser = true;
+                # https://github.com/NixOS/nixpkgs/blob/nixos-26.11/nixos/modules/services/networking/frp.nix
                 cat <<EOF
 services.frp = {
   enable = true;
@@ -2049,22 +2176,43 @@ EOF
         )
     fi
 
+    # hostname
+    if [ -n "$hostname" ]; then
+        nix_hostname="networking.hostName = \"$hostname\";"
+    fi
+
+    if is_tencent_cloud; then
+        # 不能用 /bin/sh 和 /bin/echo
+        # /nix/store/84akrjvm0clyjkwx3agr03j2iz1w4kxi-initrd-udev-rules/99-local.rules (origin unknown) contains references to /bin/sh and /bin/echo.
+        nix_udev_rules=$(
+            cat <<EOF
+services.udev.extraRules = ''
+  KERNEL=="vd*[a-z]", ACTION=="add|change", SUBSYSTEM=="block", ATTR{queue/max_sectors_kb}="512"
+'';
+boot.initrd.services.udev.rules = ''
+  KERNEL=="vd*[a-z]", ACTION=="add|change", SUBSYSTEM=="block", ATTR{queue/max_sectors_kb}="512"
+'';
+EOF
+        )
+    fi
+
     # TODO: 准确匹配网卡，添加 udev 或者直接配置 networkd 匹配 mac
     create_nixos_network_config /tmp/nixos_network_config.nix
 
-    del_empty_lines <<EOF | add_space 2 | add_newline both |
+    del_empty_lines <<EOF | add_space 2 | add_newline both | insert_into_file /os/etc/nixos/configuration.nix before "networking.hostName" -F
 ############### Add by reinstall.sh ###############
 $nix_bootloader
+$nix_hostname
 $nix_swap
 $nix_substituters
 boot.kernelParams = [ $(get_ttys console= | quote_word) ];
 $nix_users
 $nix_openssh
 $nix_frpc
+$nix_udev_rules
 $(cat /tmp/nixos_network_config.nix)
 ###################################################
 EOF
-        insert_into_file /os/etc/nixos/configuration.nix before "networking.hostName" -F
 
     # 修改 hardware-configuration.nix
     # 在 vultr efi 机器上，nixos-generate-config 不会添加 virtio_pci
@@ -2148,8 +2296,13 @@ EOF
 add_systemd_service() {
     local os_dir=$1
     local service_name=$2
+    local service_file=$3
 
-    download "$confhome/$service_name.service" "$os_dir/etc/systemd/system/$service_name.service"
+    if [ -n "$service_file" ]; then
+        cp "$service_file" "$os_dir/etc/systemd/system/$service_name.service"
+    else
+        download "$confhome/$service_name.service" "$os_dir/etc/systemd/system/$service_name.service"
+    fi
     chroot "$os_dir" systemctl enable "$service_name.service"
 
     # aosc 首次开机会执行 preset-all
@@ -2196,11 +2349,27 @@ add_frpc_systemd_service_if_need() {
         rm -f "$os_dir/frpc.tar.gz"
         chmod a+x "$os_dir/usr/local/bin/frpc"
 
-        # frpc conf
-        cp -f /configs/frpc.* "$os_dir/usr/local/etc/frpc/"
+        # frpc toml
+        cp -f /configs/frpc.* "$os_dir/usr/local/etc/frpc/frpc.toml"
+        download "$confhome/frpc.service" /tmp/frpc.service
+        if [ "$(chroot $os_dir systemctl --version | head -1 | awk '{print $2}')" -ge 247 ]; then
+            # 新版本 systemd
+            sed -i 's/^\[X-Service-New\]$/[Service]/' /tmp/frpc.service
+            chroot "$os_dir" chown root:root /usr/local/etc/frpc/frpc.toml
+            chroot "$os_dir" chmod 600 /usr/local/etc/frpc/frpc.toml
+        else
+            # 旧版本 systemd
+            sed -i 's/^\[X-Service-Old\]$/[Service]/' /tmp/frpc.service
+            chroot "$os_dir" useradd --system --no-create-home \
+                --home-dir /nonexistent \
+                --shell /sbin/nologin \
+                frpc
+            chroot "$os_dir" chown root:frpc /usr/local/etc/frpc/frpc.toml
+            chroot "$os_dir" chmod 640 /usr/local/etc/frpc/frpc.toml
+        fi
 
         # 添加服务
-        add_systemd_service "$os_dir" frpc
+        add_systemd_service "$os_dir" frpc /tmp/frpc.service
     fi
 }
 
@@ -2217,19 +2386,70 @@ get_fs_of_mount_point() {
     mount | awk -v mp="$1" '$3==mp {print $5}' | grep .
 }
 
+# 用户 --hostname：写入最终系统的 /etc/hostname 和 /etc/hosts
+apply_user_hostname() {
+    local os_dir=$1
+    [ -n "$hostname" ] || return 0
+    echo "$hostname" >"$os_dir/etc/hostname"
+    if [ -f "$os_dir/etc/hosts" ]; then
+        if grep -q '^127\.0\.1\.1' "$os_dir/etc/hosts"; then
+            sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $hostname/" "$os_dir/etc/hosts"
+        else
+            echo "127.0.1.1 $hostname" >>"$os_dir/etc/hosts"
+        fi
+    fi
+}
+
+# 用户 --dns：让 ifupdown 系的 DHCP 客户端固定使用用户 DNS
+# 否则开机时 dhcpcd/dhclient 会用 DHCP 下发的 DNS 覆盖 resolv.conf
+apply_user_dns_for_dhcp_client() {
+    local os_dir=$1
+    [ -n "$user_dns" ] || return 0
+    # debian 13+ / kali / alpine 用 dhcpcd，全局静态 DNS 须在 interface 块之前
+    if [ -f "$os_dir/etc/dhcpcd.conf" ]; then
+        if grep -q '^static domain_name_servers=' "$os_dir/etc/dhcpcd.conf"; then
+            # 镜像自带静态 DNS 时，以用户指定的值为准
+            sed -i "s/^static domain_name_servers=.*/static domain_name_servers=$user_dns/" "$os_dir/etc/dhcpcd.conf"
+        else
+            {
+                echo "static domain_name_servers=$user_dns"
+                cat "$os_dir/etc/dhcpcd.conf"
+            } >"$os_dir/etc/dhcpcd.conf.new" &&
+                mv "$os_dir/etc/dhcpcd.conf.new" "$os_dir/etc/dhcpcd.conf"
+        fi
+    fi
+    # debian ≤12 用 isc-dhcp-client
+    if [ -f "$os_dir/etc/dhcp/dhclient.conf" ]; then
+        local dns_comma
+        dns_comma=$(echo $user_dns | tr ' ' ',')
+        if grep -q '^supersede domain-name-servers' "$os_dir/etc/dhcp/dhclient.conf"; then
+            # 镜像自带 supersede 时，以用户指定的值为准
+            sed -i "s/^supersede domain-name-servers .*/supersede domain-name-servers $dns_comma;/" "$os_dir/etc/dhcp/dhclient.conf"
+        else
+            {
+                echo "supersede domain-name-servers $dns_comma;"
+                cat "$os_dir/etc/dhcp/dhclient.conf"
+            } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
+                mv "$os_dir/etc/dhcp/dhclient.conf.new" "$os_dir/etc/dhcp/dhclient.conf"
+        fi
+    fi
+}
+
 basic_init() {
     local os_dir=$1
 
+    apply_user_hostname "$os_dir"
+
     # 此时不能用
-    # chroot $os_dir timedatectl set-timezone Asia/Shanghai
+    # chroot $os_dir timedatectl set-timezone Etc/UTC
     # Failed to create bus connection: No such file or directory
 
     # debian 11 没有 systemd-firstboot
     if is_have_cmd_on_disk $os_dir systemd-firstboot; then
         if chroot $os_dir systemd-firstboot --help | grep -wq '\--force'; then
-            chroot $os_dir systemd-firstboot --timezone=Asia/Shanghai --force
+            chroot $os_dir systemd-firstboot --timezone=Etc/UTC --force
         else
-            chroot $os_dir systemd-firstboot --timezone=Asia/Shanghai
+            chroot $os_dir systemd-firstboot --timezone=Etc/UTC
         fi
     fi
 
@@ -2278,6 +2498,40 @@ basic_init() {
     add_frpc_systemd_service_if_need $os_dir
 }
 
+download_and_extract_pacman_pkg() {
+    local mirror=$1
+    local repo=$2
+    local pkg=$3
+    local file_to_extract=$4
+    local dest_dir=$5
+    mkdir -p "$dest_dir"
+
+    local tmp_dir http_dir
+    tmp_dir=$(mktemp -d -p "$dest_dir")
+    http_dir=$(echo "$mirror" | sed -e "s/\$repo/$repo/" -e "s/\$arch/$(uname -m)/")
+
+    download "$http_dir/$repo.db" "$tmp_dir/$repo.db"
+
+    # archlinux 是 tar.zst
+    # archlinuxarm 是 tar.xz
+    # archlinuxcn 是 tar.zst
+    apk add tar file xz zstd
+
+    # 找到包名
+    pkg_tar_xx=$(tar -xf "$tmp_dir/$repo.db" -O --wildcards "$pkg-*/desc" |
+        grep "^$pkg-.*-any\.pkg\.tar\..*" | sort -Vr | head -1)
+
+    # 下载并解压
+    download "$http_dir/$pkg_tar_xx" "$tmp_dir/$pkg_tar_xx"
+    tar -xf "$tmp_dir/$pkg_tar_xx" \
+        -C "$dest_dir" \
+        "$file_to_extract"
+
+    # 清理
+    rm -rf "$tmp_dir"
+    apk del tar file xz zstd
+}
+
 install_arch_gentoo_aosc() {
     info "install $distro"
 
@@ -2289,8 +2543,18 @@ install_arch_gentoo_aosc() {
     )
 
     set_locale() {
-        echo "C.UTF-8 UTF-8" >>$os_dir/etc/locale.gen
+        # 如果存在注释/非注释的 en_US.UTF-8 UTF-8
+        # 则取消注释
+        if grep -Eq '^[# ]*en_US\.UTF-8 UTF-8' $os_dir/etc/locale.gen; then
+            sed -Ei 's/^[# ]*en_US\.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' $os_dir/etc/locale.gen
+        else
+            echo 'en_US.UTF-8 UTF-8' >>$os_dir/etc/locale.gen
+        fi
         chroot $os_dir locale-gen
+
+        # chroot $os_dir localectl set-locale en_US.UTF-8
+        # chroot $os_dir systemd-firstboot --locale=en_US.UTF-8 --force
+        echo 'LANG=en_US.UTF-8' >$os_dir/etc/locale.conf
     }
 
     # shellcheck disable=SC2317
@@ -2315,7 +2579,7 @@ install_arch_gentoo_aosc() {
 
         # 设置 repo
         insert_into_file $alpine_rootfs/etc/pacman.conf before '\[core\]' <<EOF
-SigLevel = Never
+SigLevel = Required DatabaseOptional
 ParallelDownloads = 5
 EOF
         cat <<EOF >>$alpine_rootfs/etc/pacman.conf
@@ -2328,11 +2592,25 @@ EOF
         mkdir -p $alpine_rootfs/etc/pacman.d
         # shellcheck disable=SC2016
         case "$(uname -m)" in
-        x86_64) dir='$repo/os/$arch' ;;
-        aarch64) dir='$arch/$repo' ;;
+        x86_64) repo_pattem='$repo/os/$arch' ;;
+        aarch64) repo_pattem='$arch/$repo' ;;
         esac
-        # shellcheck disable=SC2154
-        echo "Server = $mirror/$dir" >$alpine_rootfs/etc/pacman.d/mirrorlist
+        echo "Server = $mirror/$repo_pattem" >$alpine_rootfs/etc/pacman.d/mirrorlist
+
+        # 下载 keyring
+        case "$(uname -m)" in
+        x86_64) keyrings="archlinux-keyring" ;;
+        aarch64) keyrings="archlinux-keyring archlinuxarm-keyring" ;;
+        esac
+
+        for keyring in $keyrings; do
+            download_and_extract_pacman_pkg "$mirror/$repo_pattem" core "$keyring" \
+                usr/share/pacman/keyrings/ "$alpine_rootfs"
+        done
+
+        # 初始化 pacman keyring
+        chroot $alpine_rootfs pacman-key --init
+        chroot $alpine_rootfs pacman-key --populate
 
         # 安装系统
         # 要安装分区工具(包含 fsck.xxx)，用于 initramfs 检查分区数据
@@ -2380,9 +2658,6 @@ EOF
         # bsdtar: bsdtar: Failed to set default locale
         # Failed to set default locale
         set_locale
-        if [ "$(uname -m)" = aarch64 ]; then
-            chroot $os_dir pacman-key --lsign-key builder@archlinuxarm.org
-        fi
 
         # firmware + microcode
         if fw_pkgs=$(get_ucode_firmware_pkgs) && [ -n "$fw_pkgs" ]; then
@@ -2598,12 +2873,15 @@ EOF
         chroot $os_dir systemctl enable systemd-resolved
 
         apk add cloud-init
-        # 第二次运行会报错
-        useradd systemd-network || true
         create_cloud_init_network_config net.cfg
         cat -n net.cfg
-        # 正常应该是 -D gentoo，但 alpine 的 cloud-init 包缺少 gentoo 配置
+
+        # cloud-init 渲染 networkd 配置时，系统要有 systemd-network 用户，不然会报错
+        if ! grep -q '^systemd-network:' /etc/passwd; then
+            useradd --system systemd-network
+        fi
         cloud-init devel net-convert -p net.cfg -k yaml -d out -D alpine -O networkd
+        userdel systemd-network
 
         # 注意名字是 10-cloud-init-eth*.network，fix-eth-name.sh 会此文件名查找配置文件
         cp out/etc/systemd/network/10-cloud-init-eth*.network $os_dir/etc/systemd/network/
@@ -2855,7 +3133,11 @@ is_ends_with_digit() {
     [[ "$1" =~ [0-9]$ ]]
 }
 
-xda() {
+is_digit() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+_xda() {
     if [ -n "$1" ]; then
         if is_ends_with_digit "$xda"; then
             echo "${xda}p$1"
@@ -2865,6 +3147,29 @@ xda() {
     else
         echo "$xda"
     fi
+}
+
+xda() {
+    # 传进来的是空值或 1 2 3 等
+    if [ -z "$1" ] || is_digit "$1"; then
+        _xda "$1"
+    else
+        # 传进来的是 efi os installer 等
+        local dev_num
+        if dev_num=$(eval echo "\$dev_$1" | grep -Eo '[0-9]+$'); then
+            _xda "$dev_num"
+        else
+            error_and_exit "Cannot find device number for $1"
+        fi
+    fi
+}
+
+fill_zero() {
+    local dev=$1
+
+    local bytes
+    bytes=$(blockdev --getsize64 "$dev")
+    head -c "$bytes" /dev/zero >"$dev"
 }
 
 create_part() {
@@ -2883,11 +3188,16 @@ create_part() {
     wipefs -a -f /dev/$xda
     apk del wipefs
 
+    # 下面用 dd 擦除 bios_grub 分区
+    # 因为硬盘同时存在 efi bios_grub 分区时
+    # efi 平台没用到 bios_grub 分区
+    # 不擦除 bios_grub 分区的话，parted 会显示残留的文件系统签名
+
     # shellcheck disable=SC2154
     if [ "$distro" = windows ]; then
         if ! size_bytes=$(get_link_file_size "$iso"); then
-            # 默认值，目前最大的 iso 小于 8g
-            size_bytes=$((8 * 1024 * 1024 * 1024))
+            # 默认值，目前最大的 iso 小于 10g
+            size_bytes=$((10 * 1024 * 1024 * 1024))
         fi
 
         # 按iso容量计算分区大小
@@ -2900,8 +3210,6 @@ create_part() {
         part_size="$((size_bytes / 1024 / 1024 + 200))MiB"
 
         apk add ntfs-3g-progs
-        # 虽然ntfs3不需要fuse，但wimmount需要，所以还是要保留
-        modprobe fuse ntfs3
         if is_efi; then
             # efi
             parted /dev/$xda -s -- \
@@ -2915,10 +3223,10 @@ create_part() {
                 set 3 msftdata on
             update_part
 
-            mkfs.fat -n efi "/dev/$(xda 1)"                   #1 efi
-            dd if=/dev/zero of="/dev/$(xda 2)" bs=1M count=16 #2 msr
-            mkfs.ntfs -f -F -L os "/dev/$(xda 3)"             #3 os
-            mkfs.ntfs -f -F -L installer "/dev/$(xda 4)"      #4 installer
+            dev_efi="/dev/$(xda 1)"       #1 efi
+            dev_msr="/dev/$(xda 2)"       #2 msr
+            dev_os="/dev/$(xda 3)"        #3 os
+            dev_installer="/dev/$(xda 4)" #4 installer
         else
             # bios + mbr 启动盘最大可用 2t
             if is_xda_gt_2t; then
@@ -2933,11 +3241,20 @@ create_part() {
                 mkpart primary ntfs 1MiB ${border} \
                 mkpart primary ntfs ${border} ${max_usable_size} \
                 set 1 boot on
-            update_part
 
-            mkfs.ntfs -f -F -L os "/dev/$(xda 1)"        #1 os
-            mkfs.ntfs -f -F -L installer "/dev/$(xda 2)" #2 installer
+            dev_os="/dev/$(xda 1)"        #1 os
+            dev_installer="/dev/$(xda 2)" #2 installer
         fi
+
+        # diskpart 分区名称只可以显示 11 个字符
+        INSTALLER_PART_LABEL="inst_$(tr -dc "a-z0-9" </dev/urandom | head -c4)"
+
+        update_part
+        [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"                    # efi
+        [ -n "$dev_msr" ] && fill_zero "$dev_msr"                   # msr
+        mkfs.ntfs -f -F "$dev_os"                                   # os
+        sleep 1                                                     # 在同一秒 mkfs.ntfs 生成的 uuid 一样
+        mkfs.ntfs -f -F -L "$INSTALLER_PART_LABEL" "$dev_installer" # installer
     elif [ "$distro" = fnos ]; then
         # 1. 官方安装器对系统盘大小的定义包含引导分区大小
         # 2. 官方 efi 用的是 1MiB-100M，但我们用 1MiB-101MiB
@@ -2990,10 +3307,10 @@ create_part() {
                 mkpart BOOT fat32 1MiB 101MiB \
                 mkpart SYSTEM ext4 101MiB 100% \
                 set 1 esp on
-            update_part
 
-            mkfs.fat "/dev/$(xda 1)"                #1 efi
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os + installer
+            dev_efi="/dev/$(xda 1)" #1 efi
+            dev_os="/dev/$(xda 2)"  #2 os + installer
+
         elif is_xda_gt_2t; then
             # bios > 2t
             # 官方安装器是 mkpart BOOT 1M 100M，无论 esp 或者 bios_grub 都用这个分区和大小
@@ -3002,10 +3319,10 @@ create_part() {
                 mkpart BOOT ext4 1MiB 101MiB \
                 mkpart SYSTEM ext4 101MiB 100% \
                 set 1 bios_grub on
-            update_part
 
-            echo                                    #1 bios_boot
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os + installer
+            dev_grub="/dev/$(xda 1)" #1 bios_grub
+            dev_os="/dev/$(xda 2)"   #2 os + installer
+
         else
             # bios
             parted /dev/$xda -s -- \
@@ -3013,12 +3330,19 @@ create_part() {
                 mkpart primary 1MiB 101MiB \
                 mkpart primary 101MiB 100% \
                 set 2 boot on
-            update_part
 
-            echo                                    #1 官方安装有这个分区
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os + installer
+            dev_empty="/dev/$(xda 1)" #1 官方安装有这个分区
+            dev_os="/dev/$(xda 2)"    #2 os + installer
         fi
-    elif is_use_cloud_image; then
+
+        update_part
+        [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"      # efi
+        [ -n "$dev_grub" ] && fill_zero "$dev_grub"   # bios_grub
+        [ -n "$dev_empty" ] && fill_zero "$dev_empty" # 官方安装有这个分区
+        mkfs.ext4 -F $ext4_opts "$dev_os"             # os + installer
+    # 云镜像或者 dd qcow2
+    elif is_use_cloud_image ||
+        { [ "$distro" = dd ] && [ "$img_type" = qemu ]; }; then
         installer_part_size="$(get_cloud_image_part_size)"
         # 这几个系统不使用dd，而是复制文件
         if [ "$distro" = centos ] || [ "$distro" = almalinux ] || [ "$distro" = rocky ] ||
@@ -3034,11 +3358,11 @@ create_part() {
                     mkpart '" "' $fs 101MiB -$installer_part_size \
                     mkpart '" "' ext4 -$installer_part_size 100% \
                     set 1 esp on
-                update_part
 
-                mkfs.fat -n efi "/dev/$(xda 1)"           #1 efi
-                echo                                      #2 os 用目标系统的格式化工具
-                mkfs.ext4 -F -L installer "/dev/$(xda 3)" #3 installer
+                dev_efi="/dev/$(xda 1)"       #1 efi
+                dev_os="/dev/$(xda 2)"        #2 os 用目标系统的格式化工具
+                dev_installer="/dev/$(xda 3)" #3 installer
+
             else
                 parted /dev/$xda -s -- \
                     mklabel gpt \
@@ -3046,23 +3370,32 @@ create_part() {
                     mkpart '" "' $fs 2MiB -$installer_part_size \
                     mkpart '" "' ext4 -$installer_part_size 100% \
                     set 1 bios_grub on
-                update_part
 
-                echo                                      #1 bios_boot
-                echo                                      #2 os 用目标系统的格式化工具
-                mkfs.ext4 -F -L installer "/dev/$(xda 3)" #3 installer
+                dev_grub="/dev/$(xda 1)"      #1 bios_grub
+                dev_os="/dev/$(xda 2)"        #2 os 用目标系统的格式化工具
+                dev_installer="/dev/$(xda 3)" #3 installer
             fi
+
+            update_part
+            [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"    # efi
+            [ -n "$dev_grub" ] && fill_zero "$dev_grub" # bios_grub
+            :                                           # os 用目标系统的格式化工具
+            mkfs.ext4 -F "$dev_installer"               # installer
         else
-            # 使用 dd qcow2
-            # fedora debian opensuse arch gentoo
+            # 以下都用 dd qcow2
+            # 1. 云镜像安装 fedora debian opensuse arch gentoo
+            # 2. dd 模式安装 qcow2 镜像
             parted /dev/$xda -s -- \
                 mklabel gpt \
                 mkpart '" "' ext4 1MiB -$installer_part_size \
                 mkpart '" "' ext4 -$installer_part_size 100%
-            update_part
 
-            mkfs.ext4 -F -L os "/dev/$(xda 1)"        #1 os
-            mkfs.ext4 -F -L installer "/dev/$(xda 2)" #2 installer
+            dev_os="/dev/$(xda 1)"        #1 os
+            dev_installer="/dev/$(xda 2)" #2 installer
+
+            update_part
+            :                             # os 不需要格式化，dd 镜像会覆盖此分区
+            mkfs.ext4 -F "$dev_installer" # installer
         fi
     elif [ "$distro" = alpine ] || [ "$distro" = arch ] || [ "$distro" = gentoo ] ||
         [ "$distro" = nixos ] || [ "$distro" = aosc ]; then
@@ -3077,10 +3410,10 @@ create_part() {
                 mkpart '" "' fat32 1MiB 101MiB \
                 mkpart '" "' ext4 101MiB 100% \
                 set 1 boot on
-            update_part
 
-            mkfs.fat "/dev/$(xda 1)"                #1 efi
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os
+            dev_efi="/dev/$(xda 1)" #1 efi
+            dev_os="/dev/$(xda 2)"  #2 os
+
         elif is_xda_gt_2t; then
             # bios > 2t
             parted /dev/$xda -s -- \
@@ -3088,22 +3421,26 @@ create_part() {
                 mkpart '" "' ext4 1MiB 2MiB \
                 mkpart '" "' ext4 2MiB 100% \
                 set 1 bios_grub on
-            update_part
 
-            echo                                    #1 bios_boot
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os
+            dev_grub="/dev/$(xda 1)" #1 bios_grub
+            dev_os="/dev/$(xda 2)"   #2 os
+
         else
             # bios
             parted /dev/$xda -s -- \
                 mklabel msdos \
                 mkpart primary ext4 1MiB 100% \
                 set 1 boot on
-            update_part
 
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 1)" #1 os
+            dev_os="/dev/$(xda 1)" #1 os
         fi
+
+        update_part
+        [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"    # efi
+        [ -n "$dev_grub" ] && fill_zero "$dev_grub" # bios_grub
+        mkfs.ext4 -F $ext4_opts "$dev_os"           # os
     else
-        # 安装红帽系或ubuntu
+        # iso 安装红帽系或ubuntu
         # 对于红帽系是临时分区表，安装时除了 installer 分区，其他分区会重建为默认的大小
         # 对于ubuntu是最终分区表，因为 ubuntu 的安装器不能调整个别分区，只能重建整个分区表
         # installer 2g分区用fat格式刚好塞得下ubuntu-22.04.3 iso，而ext4塞不下或者需要改参数
@@ -3131,11 +3468,11 @@ create_part() {
                 mkpart '" "' ext4 1025MiB -$installer_part_size \
                 mkpart '" "' ext4 -$installer_part_size 100% \
                 set 1 boot on
-            update_part
 
-            mkfs.fat -n efi "/dev/$(xda 1)"                      #1 efi
-            mkfs.ext4 -F -L os "/dev/$(xda 2)"                   #2 os
-            mkfs.ext4 -F -L installer $ext4_opts "/dev/$(xda 3)" #2 installer
+            dev_efi="/dev/$(xda 1)"       #1 efi
+            dev_os="/dev/$(xda 2)"        #2 os
+            dev_installer="/dev/$(xda 3)" #3 installer
+
         elif is_xda_gt_2t; then
             # bios > 2t
             parted /dev/$xda -s -- \
@@ -3144,11 +3481,10 @@ create_part() {
                 mkpart '" "' ext4 2MiB -$installer_part_size \
                 mkpart '" "' ext4 -$installer_part_size 100% \
                 set 1 bios_grub on
-            update_part
 
-            echo                                                 #1 bios_boot
-            mkfs.ext4 -F -L os "/dev/$(xda 2)"                   #2 os
-            mkfs.ext4 -F -L installer $ext4_opts "/dev/$(xda 3)" #3 installer
+            dev_grub="/dev/$(xda 1)"      #1 bios_grub
+            dev_os="/dev/$(xda 2)"        #2 os
+            dev_installer="/dev/$(xda 3)" #3 installer
         else
             # bios
             parted /dev/$xda -s -- \
@@ -3156,12 +3492,17 @@ create_part() {
                 mkpart primary ext4 1MiB -$installer_part_size \
                 mkpart primary ext4 -$installer_part_size 100% \
                 set 1 boot on
-            update_part
 
-            mkfs.ext4 -F -L os "/dev/$(xda 1)"                   #1 os
-            mkfs.ext4 -F -L installer $ext4_opts "/dev/$(xda 2)" #2 installer
+            dev_os="/dev/$(xda 1)"        #1 os
+            dev_installer="/dev/$(xda 2)" #2 installer
         fi
         update_part
+
+        [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"              # efi
+        [ -n "$dev_grub" ] && fill_zero "$dev_grub"           # bios_grub
+        mkfs.ext4 -F -L os "$dev_os"                          # os
+        mkfs.ext4 -F -L installer $ext4_opts "$dev_installer" # installer
+        # 保留分区名，因为 redhat/ubuntu iso 安装模式依赖分区名
     fi
 
     update_part
@@ -3215,6 +3556,7 @@ create_cloud_init_network_config() {
 
     apk add yq-go
 
+    # 全局，不分网卡
     need_set_dns4=false
     need_set_dns6=false
 
@@ -3232,26 +3574,28 @@ create_cloud_init_network_config() {
         subnet_id=0
 
         # ipv4
-        if is_dhcpv4; then
-            yq -i ".network.config[$config_id].subnets[$subnet_id] = {\"type\": \"dhcp4\"}" $ci_file
-            subnet_id=$((subnet_id + 1))
-        elif is_staticv4; then
-            need_set_dns4=true
-            get_netconf_to ipv4_addr
-            get_netconf_to ipv4_gateway
-            yq -i ".network.config[$config_id].subnets[$subnet_id] = {
+        if is_dhcpv4 || is_staticv4; then
+            if is_dhcpv4; then
+                yq -i ".network.config[$config_id].subnets[$subnet_id] = {\"type\": \"dhcp4\"}" $ci_file
+            elif is_staticv4; then
+                get_netconf_to ipv4_addr
+                get_netconf_to ipv4_gateway
+                yq -i ".network.config[$config_id].subnets[$subnet_id] = {
                     \"type\": \"static\",
                     \"address\": \"$ipv4_addr\",
                     \"gateway\": \"$ipv4_gateway\" }
                     " $ci_file
-
-            # 旧版 cloud-init 有 bug
-            # 有的版本会只从第一种配置中读取 dns，有的从第二种读取
-            # 因此写两种配置
-            # https://github.com/canonical/cloud-init/commit/1b8030e0c7fd6fbff7e38ad1e3e6266ae50c83a5
-            for cur in $(get_current_dns 4); do
-                yq -i ".network.config[$config_id].subnets[$subnet_id].dns_nameservers += [\"$cur\"]" $ci_file
-            done
+            fi
+            if should_add_ipv4_static_dns; then
+                # 旧版 cloud-init 有 bug
+                # 有的版本会只从第一种配置中读取 dns，有的从第二种读取
+                # 因此写两种配置
+                # https://github.com/canonical/cloud-init/commit/1b8030e0c7fd6fbff7e38ad1e3e6266ae50c83a5
+                for cur in $(get_current_dns 4); do
+                    yq -i ".network.config[$config_id].subnets[$subnet_id].dns_nameservers += [\"$cur\"]" $ci_file
+                done
+                need_set_dns4=true
+            fi
             subnet_id=$((subnet_id + 1))
         fi
 
@@ -3301,7 +3645,7 @@ create_cloud_init_network_config() {
         fi
 
         # 有 ipv6 但需设置 dns 的情况
-        if is_need_manual_set_dnsv6; then
+        if should_add_ipv6_static_dns; then
             need_set_dns6=true
             for cur in $(get_current_dns 6); do
                 yq -i ".network.config[$config_id].subnets[$subnet_id].dns_nameservers += [\"$cur\"]" $ci_file
@@ -3442,6 +3786,7 @@ modify_windows() {
     # 3. 合并分区
     # 可能 unattend.xml 已经设置了ExtendOSPartition，不过运行resize没副作用
     download $confhome/windows-resize.bat $os_dir/windows-resize.bat
+    sed -i "s/@installer_part_label@/$INSTALLER_PART_LABEL/gi" $os_dir/windows-resize.bat
     bats="$bats windows-resize.bat"
 
     # 4. 网络设置
@@ -3472,7 +3817,18 @@ EOF
         bats="$bats windows-set-user-password-never-expires.bat"
     fi
 
-    # 6. frp
+    # 6. 禁止多次登录失败后锁定账户
+    # shellcheck disable=SC2154
+    if [ "$no_lockout_threshold" = 1 ]; then
+        cat <<EOF >$os_dir/windows-set-no-lockout-threshold.bat
+net accounts /lockoutthreshold:0
+del "%~f0"
+EOF
+        unix2dos $os_dir/windows-set-no-lockout-threshold.bat
+        bats="$bats windows-set-no-lockout-threshold.bat"
+    fi
+
+    # 7. frp
     if ls /configs/frpc.* >/dev/null 2>&1; then
         if [ "$(get_windows_arch_from_windows_drive "$os_dir" | to_lower)" = x86 ]; then
             os_bit=32
@@ -3797,6 +4153,14 @@ create_network_manager_config() {
     cp /out/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection \
         $os_dir/etc/NetworkManager/system-connections/
 
+    # 用户指定 DNS：不再合并 DHCP 下发的 DNS
+    # 两个协议族都要关闭，否则双栈时 NM 会合并自动 IPv6 DNS
+    if [ -n "$user_dns" ]; then
+        for file in "$os_dir"/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection; do
+            sed -i -e '/^\[ipv4\]$/a ignore-auto-dns=true' -e '/^\[ipv6\]$/a ignore-auto-dns=true' "$file"
+        done
+    fi
+
     # 清理
     rm -rf /out
     apk del cloud-init
@@ -3859,19 +4223,6 @@ EOF
         create_network_manager_config /net.cfg "$os_dir"
         rm /net.cfg
 
-        # TODO: fedora 43 eol 后删除
-        # 删除 cloud-init 会删除依赖包 netcat
-        # 但是删除 netcat 时会报错
-        # 因此保留 netcat 包
-        # >>> Running %preun scriptlet: netcat-0:1.229-3.fc43.x86_64
-        # >>> Error in %preun scriptlet: netcat-0:1.229-3.fc43.x86_64
-        # >>> Scriptlet output:
-        # >>> failed to create admindir: No such file or directory
-        # >>> [RPM] %preun(netcat-1.229-3.fc43.x86_64) scriptlet failed, exit status 2
-        # >>> [RPM] netcat-1.229-3.fc43.x86_64: erase failed
-        if [ "$distro" = fedora ] && [ "$releasever" = 43 ]; then
-            chroot $os_dir dnf mark user netcat -y
-        fi
         remove_or_disable_cloud_init $os_dir
 
         disable_selinux $os_dir
@@ -3930,10 +4281,18 @@ EOF
         else
             # non-ELTS
             if is_in_china; then
-                # 不处理 security 源 security.debian.org/debian-security 和 /etc/apt/mirrors/debian-security.list
                 for file in $os_dir/etc/apt/mirrors/debian.list $os_dir/etc/apt/sources.list; do
                     if [ -f "$file" ]; then
                         sed -i "s|deb\.debian\.org/debian|$deb_mirror|" "$file"
+                    fi
+                done
+                # security 源也跟随用户指定的镜像
+                for file in $os_dir/etc/apt/mirrors/debian-security.list \
+                    $os_dir/etc/apt/sources.list $os_dir/etc/apt/sources.list.d/debian.sources; do
+                    if [ -f "$file" ]; then
+                        # 旧地址 security.debian.org 和 debian 12 云镜像用的 deb.debian.org 都要换
+                        sed -i -e "s|security\.debian\.org/debian-security|$cn_mirror/debian-security|" \
+                            -e "s|deb\.debian\.org/debian-security|$cn_mirror/debian-security|" "$file"
                     fi
                 done
             fi
@@ -4049,11 +4408,12 @@ EOF
         # 静态时 networking 服务不会根据 /etc/network/interfaces 更新 resolv.conf
         # 动态时使用了 isc-dhcp-client 支持自动更新 resolv.conf
         # 另外 debian iso 不会安装 rdnssd
+        apply_user_dns_for_dhcp_client $os_dir
         keep_now_resolv_conf $os_dir
     fi
 
     # opensuse
-    # 1. kernel-default-base 缺少 nvme gve mlx5 mana 驱动，换成 kernel-default
+    # 1. kernel-default-base 缺少 ena gve mlx mana 驱动，换成 kernel-default
     # 2. 添加微码+固件
     # https://documentation.suse.com/smart/virtualization-cloud/html/minimal-vm/index.html
     if grep -q opensuse $os_dir/etc/os-release; then
@@ -4075,11 +4435,18 @@ EOF
         rm /net.cfg
 
         # 选择新内核
-        # 只有 leap 有 kernel-azure
-        if grep -iq leap $os_dir/etc/os-release && [ "$(get_cloud_vendor)" = azure ]; then
-            target_kernel='kernel-azure'
-        else
+        if [ "$no_cloud_kernel" = 1 ]; then
             target_kernel='kernel-default'
+        else
+            # 只有 leap 有 kernel-azure
+            # shellcheck disable=SC2046
+            if grep -iq leap $os_dir/etc/os-release && [ "$(get_cloud_vendor)" = azure ]; then
+                target_kernel='kernel-azure'
+            elif sh /can_use_cloud_kernel.sh "$xda" $(get_eths); then
+                target_kernel='kernel-default-base'
+            else
+                target_kernel='kernel-default'
+            fi
         fi
 
         # rpm -qi 不支持通配符
@@ -4270,11 +4637,12 @@ modify_os_on_disk() {
                     is_windows() { true; }
                     # 重新挂载为读写、忽略大小写
                     umount /os
-                    if ! { mount -t ntfs3 -o nocase,rw /dev/$part /os &&
+                    if ! { mount_ntfs /dev/$part /os &&
                         mount | grep -w 'on /os type' | grep -wq rw; }; then
                         # 显示警告
                         warn "Can't normally mount windows partition /dev/$part as rw."
-                        dmesg | grep -F "ntfs3($part):" || true
+                        # 同时匹配 ntfs, ntfs-3g, ntfs3
+                        dmesg | grep -F ntfs | grep -F "$part" || true
                         # 有可能 fallback 挂载成 ro, 因此先取消挂载
                         if mount | grep -wq 'on /os type'; then
                             umount /os
@@ -4283,7 +4651,7 @@ modify_os_on_disk() {
                         apk add ntfs-3g-progs
                         ntfsfix /dev/$part
                         apk del ntfs-3g-progs
-                        mount -t ntfs3 -o nocase,rw,force /dev/$part /os
+                        mount_ntfs /dev/$part /os
                     fi
                     # 获取版本号，其他地方会用到
                     get_windows_version_from_windows_drive /os
@@ -4419,7 +4787,7 @@ set_ssh_keys_and_del_password() {
     fi
 }
 
-_is_ssh_kv_effective() {
+is_ssh_kv_effective() {
     local os_dir=$1
     local key=$2
     local value=$3
@@ -4434,48 +4802,33 @@ _is_ssh_kv_effective() {
     fi
 
     # centos 7 / ubuntu 22.04 不支持 -G
+    # -G 只检测配置文件
+    # -T 会检测配置文件、host key
     if res=$(chroot "$os_dir" sshd -G 2>/dev/null || chroot "$os_dir" sshd -T 2>/dev/null); then
         # 删除自己创建的，避免后续权限不准确
         if $we_create_run_sshd_dir; then
             rm -rf "$os_dir/run/sshd"
         fi
-        printf "%s\n" "$res" | grep -Fxiq "$key $value"
+
+        # centos 7 设置 prohibit-password ，sshd -T 会显示成 without-password
+        printf "%s\n" "$res" |
+            sed 's/^permitrootlogin without-password$/permitrootlogin prohibit-password/i' |
+            if [ -n "$value" ]; then
+                grep -F -xiq "$key $value"
+            else
+                # value 为空时，只验证 key 是否存在
+                grep -E -xiq "$key .*"
+            fi
     else
         error_and_exit "Failed to verify sshd config."
     fi
-}
-
-is_ssh_kv_effective() {
-    local os_dir=$1
-    local key=$2
-    local value=$3
-
-    if _is_ssh_kv_effective "$os_dir" "$key" "$value"; then
-        return 0
-    fi
-
-    # centos 7 设置 prohibit-password ，sshd -T 会显示成 without-password
-    if [ "$(echo "$key" | to_lower)" = "permitrootlogin" ] && {
-        [ "$(echo "$value" | to_lower)" = "prohibit-password" ] ||
-            [ "$(echo "$value" | to_lower)" = "without-password" ]
-    }; then
-        if _is_ssh_kv_effective "$os_dir" "permitrootlogin" "prohibit-password" ||
-            _is_ssh_kv_effective "$os_dir" "permitrootlogin" "without-password"; then
-            return 0
-        fi
-    fi
-
-    return 1
 }
 
 change_ssh_conf_if_different() {
     local os_dir=$1
     local key=$2
     local value=$3
-    local sub_conf=$4
-    if [ -z "$sub_conf" ]; then
-        sub_conf=$(echo "01-$key.conf" | to_lower)
-    fi
+    local explicit=${4:-false} # 是否需要显式设置
 
     # 有些发行版自带了某些配置，例如
     # ubuntu:
@@ -4486,8 +4839,8 @@ change_ssh_conf_if_different() {
     # cat /etc/ssh/sshd_config.d/9999999gentoo-pam.conf | grep -i PasswordAuthentication
     # PasswordAuthentication no
 
-    # 0. 如果已经有这个配置，则不修改，避免不必要的改动
-    if is_ssh_kv_effective "$os_dir" "$key" "$value"; then
+    # 0. 如果已经有这个配置，且不需要显式设置，则不修改
+    if is_ssh_kv_effective "$os_dir" "$key" "$value" && ! $explicit; then
         return
     fi
 
@@ -4505,7 +4858,7 @@ change_ssh_conf_if_different() {
         { grep -iq "$include_line" $os_dir/etc/ssh/sshd_config ||
             grep -iq "$include_line" $os_dir/usr/etc/ssh/sshd_config; } 2>/dev/null; then
         mkdir -p $os_dir/etc/ssh/sshd_config.d/
-        echo "$key $value" >"$os_dir/etc/ssh/sshd_config.d/$sub_conf"
+        echo "$key $value" >"$os_dir/etc/ssh/sshd_config.d/01-$(echo "$key" | to_lower).conf"
     else
         # 3. 写入 sshd_config
         #    如果 sshd_config 存在此 key (无论是否已注释)，则替换，包括删除注释
@@ -4533,6 +4886,34 @@ change_ssh_conf_for_key_login() {
     if [ "$username" = root ]; then
         change_ssh_conf_if_different "$os_dir" PermitRootLogin prohibit-password
     fi
+
+    # sshd -G/-T 有 ChallengeResponseAuthentication 说明是旧版 sshd
+    # 才需要设置 ChallengeResponseAuthentication no
+
+    # OpenSSH 8.6 和以下 (包括 el8/debian 11/ubuntu 20.04 等)
+    # KbdInteractiveAuthentication ChallengeResponseAuthentication 可设置成不同的值
+    # 如果没有显式设置 ChallengeResponseAuthentication no
+    # 则 KbdInteractiveAuthentication no 不会生效 (sshd -G/-T 显示 KbdInteractiveAuthentication yes)
+
+    # 因此先 sshd -G/-T 检测有没有 ChallengeResponseAuthentication 这个 key
+    # 只要有就显式设置为 no
+    # 而且要先设置 ChallengeResponseAuthentication 后设置 KbdInteractiveAuthentication
+    # 否则 change_ssh_conf_if_different 设置 KbdInteractiveAuthentication no 时会检测到不生效而报错
+
+    # 用户传进来的 rhel-like 系统可能是支持 ChallengeResponseAuthentication 的旧版本
+    # 因此即使 el8/debian 11/ubuntu 20.04 都 EOL 后也不能删除这里
+    if is_ssh_kv_effective "$os_dir" ChallengeResponseAuthentication; then
+        change_ssh_conf_if_different "$os_dir" ChallengeResponseAuthentication no true
+    fi
+
+    # PasswordAuthentication no
+    # KbdInteractiveAuthentication yes (默认是 yes)
+    # 这种情况可以用密码登录
+    # ssh -o PreferredAuthentications=keyboard-interactive user@ip
+
+    # 多数发行版都会在 sshd_config 里设置成 no
+    # 但 opensuse 16 没有
+    change_ssh_conf_if_different "$os_dir" KbdInteractiveAuthentication no
 }
 
 change_ssh_conf_for_password_login() {
@@ -4599,10 +4980,17 @@ add_user_if_need() {
             chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- BusyBox; then
             chroot "$os_dir" adduser --disabled-password "$username"
 
-        # debian/ubuntu
+        # 新版 debian/ubuntu
         elif is_have_cmd_on_disk "$os_dir" adduser &&
-            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--disabled-password'; then
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--disabled-password' &&
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--comment'; then
             chroot "$os_dir" adduser --disabled-password --comment '' "$username"
+
+        # 旧版 debian/ubuntu
+        elif is_have_cmd_on_disk "$os_dir" adduser &&
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--disabled-password' &&
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--gecos'; then
+            chroot "$os_dir" adduser --disabled-password --gecos '' "$username"
 
         # el
         elif is_have_cmd_on_disk "$os_dir" adduser &&
@@ -4774,7 +5162,7 @@ download_qcow() {
     info "Download qcow2 image"
 
     mkdir -p /installer
-    mount /dev/disk/by-label/installer /installer
+    mount "/dev/$(xda installer)" /installer
 
     qcow_file=/installer/cloud_image.qcow2
     if [ -n "$img_type_warp" ]; then
@@ -4863,7 +5251,7 @@ get_cloud_image_part_size() {
     # 10
     # https://cloud.centos.org/centos/10-stream/x86_64/images/CentOS-Stream-GenericCloud-10-latest.x86_64.qcow2 900m
 
-    # https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/cloud/nocloud_alpine-3.19.1-x86_64-uefi-cloudinit-r0.qcow2 200m
+    # https://cdn.alpinelinux.org/v3.19/releases/cloud/nocloud_alpine-3.19.1-x86_64-uefi-cloudinit-r0.qcow2 200m
     # https://kali.download/cloud-images/current/kali-linux-2024.1-cloud-genericcloud-amd64.tar.xz 200m
     # https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2 300m
     # https://download.opensuse.org/distribution/leap/15.5/appliances/openSUSE-Leap-15.5-Minimal-VM.aarch64-Cloud.qcow2 300m
@@ -5026,7 +5414,7 @@ install_fnos() {
 
     # 挂载 /os
     mkdir -p /os
-    mount "/dev/$(xda 2)" /os
+    mount "/dev/$(xda os)" /os
 
     # 下载并挂载 iso
     mkdir -p /os/installer /iso
@@ -5067,7 +5455,7 @@ install_fnos() {
     # 挂载 /os/boot/efi
     if is_efi; then
         mkdir -p /os/boot/efi
-        mount -o "$(echo "$fstab_line_efi" | awk '{print $4}')" "/dev/$(xda 1)" /os/boot/efi
+        mount -o "$(echo "$fstab_line_efi" | awk '{print $4}')" "/dev/$(xda efi)" /os/boot/efi
     fi
 
     # 复制系统
@@ -5093,19 +5481,19 @@ install_fnos() {
         # 99M 是预留的文件系统和分区表的差值
         # 一共 200M
         apk add e2fsprogs-extra parted
-        e2fsck -p -f "/dev/$(xda 2)"
-        resize2fs "/dev/$(xda 2)" "$((FNOS_OS_PART_END_M - 200))M"
+        e2fsck -p -f "/dev/$(xda os)"
+        resize2fs "/dev/$(xda os)" "$((FNOS_OS_PART_END_M - 200))M"
         update_part
-        printf "yes" | parted /dev/$xda resizepart 2 "$((FNOS_OS_PART_END_M))MiB" ---pretend-input-tty
+        printf "yes" | parted /dev/$xda resizepart "$(xda os | grep -Eo "[0-9]+$")" "$((FNOS_OS_PART_END_M))MiB" ---pretend-input-tty
         update_part
-        resize2fs "/dev/$(xda 2)"
+        resize2fs "/dev/$(xda os)"
         update_part
         apk del e2fsprogs-extra parted
 
         # 重新挂载
-        mount "/dev/$(xda 2)" /os
+        mount "/dev/$(xda os)" /os
         if is_efi; then
-            mount -o "$(echo "$fstab_line_efi" | awk '{print $4}')" "/dev/$(xda 1)" /os/boot/efi
+            mount -o "$(echo "$fstab_line_efi" | awk '{print $4}')" "/dev/$(xda efi)" /os/boot/efi
         fi
     fi
 
@@ -5134,7 +5522,7 @@ install_fnos() {
     # fstab
     {
         # /
-        uuid=$(lsblk "/dev/$(xda 2)" -no UUID)
+        uuid=$(lsblk "/dev/$(xda os)" -no UUID)
         echo "$fstab_line_os" | sed "s/%s/$uuid/"
 
         # swapfile
@@ -5143,7 +5531,7 @@ install_fnos() {
 
         # /boot/efi
         if is_efi; then
-            uuid=$(lsblk "/dev/$(xda 1)" -no UUID)
+            uuid=$(lsblk "/dev/$(xda efi)" -no UUID)
             echo "$fstab_line_efi" | sed "s/%s/$uuid/"
         fi
     } >$os_dir/etc/fstab
@@ -5279,7 +5667,7 @@ install_qcow_by_copy() {
         if is_efi; then
             # centos/oracle 要创建efi条目
             if ! grep /boot/efi /os/etc/fstab; then
-                efi_part_uuid=$(lsblk "/dev/$(xda 1)" -no UUID)
+                efi_part_uuid=$(lsblk "/dev/$(xda efi)" -no UUID)
                 echo "UUID=$efi_part_uuid /boot/efi vfat $efi_mount_opts 0 0" >>/os/etc/fstab
             fi
         else
@@ -5333,8 +5721,18 @@ install_qcow_by_copy() {
                 fi
                 chroot_dnf install efibootmgr grub2-efi-$arch shim-$arch
             fi
-            # openeuler arm 25.09 云镜像里面的 grubaa64.efi 是用于 mbr 分区表，$root 是 hd0,msdos1
-            # 因此要重新下载 $root 是 hd0,gpt1 的 grubaa64.efi
+
+            # openeuler arm 云镜像里面的 grubaa64.efi 有问题
+
+            # 1. 会自动进入 rescue 模式
+            # set 命令输出如下
+            # fw_path='(hd0,gpt1)//EFI/openEuler'
+            # prefix='(hd0,msdos1)/efi/EFI/openEuler'
+            # root='hd0,msdos1'
+            # 将 msdos1 改成 gpt1 后才能加载 normal 正常引导
+
+            # 2. 不是来自 grub2-efi-aa64 rpm
+            # 因此重新下载 $root 是 hd0,gpt1 的 grubaa64.efi
             if $need_reinstall_grub_efi; then
                 chroot_dnf reinstall grub2-efi-$arch
             fi
@@ -5394,57 +5792,76 @@ EOF
             # sysconfig
             info 'sysconfig'
 
-            # anolis/openeuler/opencloudos 可能要安装 cloud-init
-            # opencloudos 无法使用 chroot $os_dir command -v xxx
-            # chroot: failed to run command ‘command’: No such file or directory
-            # 注意还要禁用 cloud-init 服务
-            if ! is_have_cmd_on_disk $os_dir cloud-init; then
-                chroot_dnf install cloud-init
+            # 使用目标系统内的 cloud-init
+            # 保留这个，防止未来新版本 cloud-init 不支持 sysconfig
+            if false; then
+                # anolis/openeuler/opencloudos 可能要安装 cloud-init
+                # opencloudos 无法使用 chroot $os_dir command -v xxx
+                # chroot: failed to run command ‘command’: No such file or directory
+                # 注意还要禁用 cloud-init 服务
+                if ! is_have_cmd_on_disk $os_dir cloud-init; then
+                    chroot_dnf install cloud-init
+                fi
+
+                # cloud-init 路径
+                # /usr/lib/python2.7/site-packages/cloudinit/net/
+                # /usr/lib/python3/dist-packages/cloudinit/net/
+                # /usr/lib/python3.9/site-packages/cloudinit/net/
+
+                # el7 不认识 static6，但可改成 static，作用相同
+                recognize_static6=true
+                if ls $os_dir/usr/lib/python*/*-packages/cloudinit/net/sysconfig.py 2>/dev/null &&
+                    ! grep -q static6 $os_dir/usr/lib/python*/*-packages/cloudinit/net/sysconfig.py; then
+                    recognize_static6=false
+                fi
+
+                # cloud-init 20.1 才支持以下配置
+                # https://cloudinit.readthedocs.io/en/20.4/topics/network-config-format-v1.html#subnet-ip
+                # https://cloudinit.readthedocs.io/en/21.1/topics/network-config-format-v1.html#subnet-ip
+                # ipv6_dhcpv6-stateful: Configure this interface with dhcp6
+                # ipv6_dhcpv6-stateless: Configure this interface with SLAAC and DHCP
+                # ipv6_slaac: Configure address with SLAAC
+
+                # el7 最新 cloud-init 版本
+                # centos 7         19.4-7.0.5.el7_9.6  backport 了 ipv6_xxx
+                # openeuler 20.03  19.4-15.oe2003sp4   backport 了 ipv6_xxx
+                # anolis 7         19.1.17-1.0.1.an7   没有更新到 centos7 相同版本,也没 backport ipv6_xxx，坑
+
+                # 最好还修改 ifcfg-eth* 的 IPV6_AUTOCONF
+                # 但实测 anolis7 cloud-init dhcp6 不会生成 IPV6_AUTOCONF，因此暂时不管
+                # https://www.redhat.com/zh/blog/configuring-ipv6-rhel-7-8
+                recognize_ipv6_types=true
+                if ls -d $os_dir/usr/lib/python*/*-packages/cloudinit/net/ 2>/dev/null &&
+                    ! grep -qr ipv6_slaac $os_dir/usr/lib/python*/*-packages/cloudinit/net/; then
+                    recognize_ipv6_types=false
+                fi
+
+                # 生成 cloud-init 网络配置
+                create_cloud_init_network_config $os_dir/net.cfg "$recognize_static6" "$recognize_ipv6_types"
+
+                # 转换成目标系统的网络配置
+                chroot $os_dir cloud-init devel net-convert \
+                    -p /net.cfg -k yaml -d out -D rhel -O sysconfig
+                cp $os_dir/out/etc/sysconfig/network-scripts/ifcfg-eth* $os_dir/etc/sysconfig/network-scripts/
+
+                # 清理
+                rm -rf $os_dir/net.cfg $os_dir/out
+            else
+                # 使用 alpine 的 cloud-init
+
+                # 生成 cloud-init 网络配置
+                create_cloud_init_network_config net.cfg
+
+                # 转换成目标系统的网络配置
+                apk add cloud-init-distros
+                cloud-init devel net-convert \
+                    -p /net.cfg -k yaml -d out -D rhel -O sysconfig
+                cp out/etc/sysconfig/network-scripts/ifcfg-eth* $os_dir/etc/sysconfig/network-scripts/
+
+                # 清理
+                rm -rf net.cfg out
+                apk del cloud-init-distros
             fi
-
-            # cloud-init 路径
-            # /usr/lib/python2.7/site-packages/cloudinit/net/
-            # /usr/lib/python3/dist-packages/cloudinit/net/
-            # /usr/lib/python3.9/site-packages/cloudinit/net/
-
-            # el7 不认识 static6，但可改成 static，作用相同
-            recognize_static6=true
-            if ls $os_dir/usr/lib/python*/*-packages/cloudinit/net/sysconfig.py 2>/dev/null &&
-                ! grep -q static6 $os_dir/usr/lib/python*/*-packages/cloudinit/net/sysconfig.py; then
-                recognize_static6=false
-            fi
-
-            # cloud-init 20.1 才支持以下配置
-            # https://cloudinit.readthedocs.io/en/20.4/topics/network-config-format-v1.html#subnet-ip
-            # https://cloudinit.readthedocs.io/en/21.1/topics/network-config-format-v1.html#subnet-ip
-            # ipv6_dhcpv6-stateful: Configure this interface with dhcp6
-            # ipv6_dhcpv6-stateless: Configure this interface with SLAAC and DHCP
-            # ipv6_slaac: Configure address with SLAAC
-
-            # el7 最新 cloud-init 版本
-            # centos 7         19.4-7.0.5.el7_9.6  backport 了 ipv6_xxx
-            # openeuler 20.03  19.4-15.oe2003sp4   backport 了 ipv6_xxx
-            # anolis 7         19.1.17-1.0.1.an7   没有更新到 centos7 相同版本,也没 backport ipv6_xxx，坑
-
-            # 最好还修改 ifcfg-eth* 的 IPV6_AUTOCONF
-            # 但实测 anolis7 cloud-init dhcp6 不会生成 IPV6_AUTOCONF，因此暂时不管
-            # https://www.redhat.com/zh/blog/configuring-ipv6-rhel-7-8
-            recognize_ipv6_types=true
-            if ls -d $os_dir/usr/lib/python*/*-packages/cloudinit/net/ 2>/dev/null &&
-                ! grep -qr ipv6_slaac $os_dir/usr/lib/python*/*-packages/cloudinit/net/; then
-                recognize_ipv6_types=false
-            fi
-
-            # 生成 cloud-init 网络配置
-            create_cloud_init_network_config $os_dir/net.cfg "$recognize_static6" "$recognize_ipv6_types"
-
-            # 转换成目标系统的网络配置
-            chroot $os_dir cloud-init devel net-convert \
-                -p /net.cfg -k yaml -d out -D rhel -O sysconfig
-            cp $os_dir/out/etc/sysconfig/network-scripts/ifcfg-eth* $os_dir/etc/sysconfig/network-scripts/
-
-            # 清理
-            rm -rf $os_dir/net.cfg $os_dir/out
 
             # 删除 # Created by cloud-init on instance boot automatically, do not edit.
             # 修正网络配置问题并显示文件
@@ -5452,6 +5869,11 @@ EOF
             for file in "$os_dir/etc/sysconfig/network-scripts/ifcfg-"*; do
                 if grep -q '^DHCPV6C=yes' "$file"; then
                     sed -i '/^IPV6_AUTOCONF=no/d' "$file"
+                fi
+                # 用户指定 DNS：有 DNS 行时关闭 PEERDNS，避免被 DHCP 下发的 DNS 覆盖
+                if [ -n "$user_dns" ] && grep -q '^DNS[0-9]*=' "$file"; then
+                    sed -i '/^PEERDNS=/d' "$file"
+                    sed -i '1i PEERDNS=no' "$file"
                 fi
                 cat -n "$file"
             done
@@ -5488,8 +5910,9 @@ EOF
                 if [ -f $file ]; then
                     # cn.archive.ubuntu.com 不在国内还严重丢包
                     # https://www.itdog.cn/ping/cn.archive.ubuntu.com
-                    sed -i 's/archive.ubuntu.com/mirror.nju.edu.cn/' $file # x64
-                    sed -i 's/ports.ubuntu.com/mirror.nju.edu.cn/' $file   # arm
+                    sed -i "s/archive\.ubuntu\.com/$cn_mirror/" $file # x64
+                    sed -i "s/ports\.ubuntu\.com/$cn_mirror/" $file   # arm
+                    sed -i "s/security\.ubuntu\.com/$cn_mirror/" $file
                 fi
             done
         fi
@@ -5576,6 +5999,51 @@ EOF
             rm -rf $os_dir/net.cfg
         fi
 
+        # 用户指定 DNS：直接改 50-cloud-init.yaml 的接口段
+        # 开机 fix-eth-name 只改网卡名，不会丢这段配置
+        # 不能单独写 99 文件：网卡从 eth0 改名后，两个 unit 同时匹配，主配置字典序更靠前会覆盖它
+        if [ -n "$user_dns" ]; then
+            netplan_file=$os_dir/etc/netplan/50-cloud-init.yaml
+            if [ -f "$netplan_file" ]; then
+                # 第一遍检查已有 key，避免重复；第二遍按需插入 overrides 和 nameservers
+                # 双栈接口的两个 overrides 必须写同样的 key，因此不看用户 DNS 的地址族
+                awk -v ns="$user_dns" '
+                FNR == NR {
+                    if ($0 ~ /^[[:space:]]*nameservers:[[:space:]]*$/) has_ns = 1
+                    if ($0 ~ /^[[:space:]]*dhcp4-overrides:[[:space:]]*$/) has_ov4 = 1
+                    if ($0 ~ /^[[:space:]]*dhcp6-overrides:[[:space:]]*$/) has_ov6 = 1
+                    next
+                }
+                {
+                    print
+                    match($0, /^[[:space:]]*/)
+                    ind = substr($0, 1, RLENGTH)
+                    if (!has_ov4 &&
+                        $0 ~ /^[[:space:]]*dhcp4:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp4-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                    if (!has_ov6 &&
+                        $0 ~ /^[[:space:]]*dhcp6:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp6-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                    if (!has_ns && !ns_added &&
+                        $0 ~ /^[[:space:]]*dhcp[46]:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "nameservers:"
+                        print ind "    addresses:"
+                        n = split(ns, arr, " ")
+                        for (i = 1; i <= n; i++) print ind "        - " arr[i]
+                        ns_added = 1
+                    }
+                }
+                ' "$netplan_file" "$netplan_file" >"$netplan_file.tmp" &&
+                    # 用 cat 覆写而不是 mv，保留原文件权限，避免 netplan 权限告警
+                    cat "$netplan_file.tmp" >"$netplan_file" &&
+                    rm -f "$netplan_file.tmp"
+            fi
+        fi
+
         # 自带的 60-cloudimg-settings.conf 禁止了 PasswordAuthentication
         # 可删除可不删除，因为现在会先读取有效 sshd 配置再修改 sshd 配置
         # 如果要删除 60-cloudimg-settings.conf 则要在 change_ssh_conf_if_different 之前删除
@@ -5593,7 +6061,7 @@ EOF
         # 因为 24.04 fsuuid 对应 boot 分区
         efi_grub_cfg=$os_dir/boot/efi/EFI/ubuntu/grub.cfg
         if is_efi; then
-            os_uuid=$(lsblk -rno UUID "/dev/$(xda 2)")
+            os_uuid=$(lsblk -rno UUID "/dev/$(xda os)")
             sed -Ei "s|[0-9a-f-]{36}|$os_uuid|i" $efi_grub_cfg
 
             # 24.04 移除 boot 分区后，需要添加 /boot 路径
@@ -5607,7 +6075,7 @@ EOF
         if [ -e $force_partuuid_cfg ]; then
             if is_virt; then
                 # 更改写死的 partuuid
-                os_part_uuid=$(lsblk -rno PARTUUID "/dev/$(xda 2)")
+                os_part_uuid=$(lsblk -rno PARTUUID "/dev/$(xda os)")
                 sed -i "s/^GRUB_FORCE_PARTUUID=.*/GRUB_FORCE_PARTUUID=$os_part_uuid/" $force_partuuid_cfg
             else
                 # 独服不应该使用 initrdless boot
@@ -5655,6 +6123,7 @@ EOF
     # centos/rocky/almalinux/rhel: xfs
     # oracle x86_64:          lvm + xfs
     # oracle aarch64 cloud:   xfs
+    # openeuler x64/arm:      mbr 分区表 + ext4
     # alibaba cloud linux 3:  ext4
 
     is_lvm_image=false
@@ -5701,7 +6170,7 @@ EOF
     os_part='' boot_part='' efi_part=''
     mkdir -p /nbd-test
     for part in $(lsblk /dev/nbd0p* --sort SIZE -no NAME,FSTYPE |
-        grep -E ' (ext4|xfs|fat|vfat)$' | awk '{print $1}' | tac); do
+        grep -E ' (ext4|xfs|btrfs|fat|vfat)$' | awk '{print $1}' | tac); do
         mapper_part=$part
         if $is_lvm_image && [ -e /dev/mapper/$part ]; then
             mapper_part=mapper/$part
@@ -5758,8 +6227,8 @@ EOF
     mount_nouuid /dev/$os_part /nbd/
     mount_pseudo_fs /nbd/
     case "$os_part_fstype" in
-    ext4) chroot /nbd mkfs.ext4 -F -L "$os_part_label" -U "$os_part_uuid" "/dev/$(xda 2)" ;;
-    xfs) chroot /nbd mkfs.xfs -f -L "$os_part_label" -m uuid=$os_part_uuid "/dev/$(xda 2)" ;;
+    ext4) chroot /nbd mkfs.ext4 -F -L "$os_part_label" -U "$os_part_uuid" "/dev/$(xda os)" ;;
+    xfs) chroot /nbd mkfs.xfs -f -L "$os_part_label" -m uuid=$os_part_uuid "/dev/$(xda os)" ;;
     esac
     umount -R /nbd/
 
@@ -5767,7 +6236,7 @@ EOF
 
     # 创建并挂载 /os
     mkdir -p /os
-    mount -o noatime "/dev/$(xda 2)" /os/
+    mount -o noatime "/dev/$(xda os)" /os/
 
     # 如果是 efi 则创建 /os/boot/efi
     # 如果镜像有 efi 分区也创建 /os/boot/efi，用于复制 efi 分区的文件
@@ -5778,7 +6247,7 @@ EOF
         # 预先挂载 /os/boot/efi 因为可能 boot 和 efi 在同一个分区（openeuler 24.03 arm）
         # 复制 boot 时可以会复制 efi 的文件
         if is_efi; then
-            mount -o $efi_mount_opts "/dev/$(xda 1)" /os/boot/efi/
+            mount -o $efi_mount_opts "/dev/$(xda efi)" /os/boot/efi/
         fi
     fi
 
@@ -5829,7 +6298,7 @@ EOF
     if is_efi && [ -n "$efi_part_uuid" ] && ! [ "$efi_part" = "$os_part" ]; then
         info "Copy efi partition uuid"
         apk add mtools
-        mlabel -N "$(echo $efi_part_uuid | sed 's/-//')" -i "/dev/$(xda 1)" ::$efi_part_label
+        mlabel -N "$(echo $efi_part_uuid | sed 's/-//')" -i "/dev/$(xda efi)" ::$efi_part_label
         apk del mtools
         update_part
     fi
@@ -5837,15 +6306,16 @@ EOF
     # 删除 installer 分区并扩容
     info "Delete installer partition"
     apk add parted
-    parted /dev/$xda -s -- rm 3
+    installer_part_id=$(xda installer | grep -Eo '[0-9]+$')
+    parted /dev/$xda -s -- rm "$installer_part_id"
     update_part
     resize_after_install_cloud_image
 
     # 重新挂载 /os /boot/efi
     info "Re-mount disk"
-    mount -o noatime "/dev/$(xda 2)" /os/
+    mount -o noatime "/dev/$(xda os)" /os/
     if is_efi; then
-        mount -o $efi_mount_opts "/dev/$(xda 1)" /os/boot/efi/
+        mount -o $efi_mount_opts "/dev/$(xda efi)" /os/boot/efi/
     fi
 
     # 创建 swap
@@ -5953,7 +6423,7 @@ dd_qcow() {
     else
         # 将前1M dd到内存，将1M之后 dd到硬盘
         qemu-img dd if=$qcow_file of=/first-1M bs=1M count=1
-        qemu-img dd if=$qcow_file of=/dev/disk/by-label/os bs=1M skip=1
+        qemu-img dd if=$qcow_file of=/dev/$xda bs=1M skip=1
     fi
 
     # 已 dd 并断开连接 qcow，可删除 qemu-img
@@ -6098,47 +6568,66 @@ resize_after_install_cloud_image() {
     fi
 }
 
+mount_ntfs() {
+    local dev=$1
+    local mnt=$2
+
+    mkdir -p "$mnt"
+
+    # -i 防止使用 ntfs-3g 附带的 mount.ntfs
+    # -o rw 防止 fallback 成只读
+    # ntfs3 驱动支持 -o force, ntfs 驱动不支持
+    mount -i -t ntfs -o rw,nocase "$dev" "$mnt"
+}
+
 mount_part_basic_layout() {
     local os_dir=$1
     local efi_dir=$2
+    local os_fs=$3
 
-    if is_efi || is_xda_gt_2t; then
-        os_part_num=2
-    else
-        os_part_num=1
-    fi
+    # 注意 busybox mount 不支持 -m 自动创建挂载点
 
     # 挂载系统分区
-    mkdir -p $os_dir
-    mount -t ext4 "/dev/$(xda $os_part_num)" $os_dir
+    # 如果安装了 util-linux，可以自动识别文件系统类型
+    local t_opts=
+    if [ -n "$os_fs" ]; then
+        t_opts="-t $os_fs"
+    fi
+    mkdir -p "$os_dir"
+    mount $t_opts "/dev/$(xda os)" "$os_dir"
 
     # 挂载 efi 分区
     if is_efi; then
-        mkdir -p $efi_dir
-        mount -t vfat -o umask=077 "/dev/$(xda 1)" $efi_dir
+        mkdir -p "$efi_dir"
+        mount -t vfat -o umask=077 "/dev/$(xda efi)" "$efi_dir"
     fi
 }
 
 mount_part_for_iso_installer() {
     info "Mount part for iso installer"
 
-    if [ "$distro" = windows ]; then
-        mount_args="-t ntfs3 -o nocase"
-    else
-        mount_args=
-    fi
+    # 注意 busybox mount 不支持 -m 自动创建挂载点
 
     # 挂载主分区
     mkdir -p /os
-    mount $mount_args /dev/disk/by-label/os /os
+    if [ "$distro" = windows ]; then
+        mount_ntfs "/dev/$(xda os)" /os
+    else
+        mount "/dev/$(xda os)" /os
+    fi
 
     # 挂载其他分区
     if is_efi; then
         mkdir -p /os/boot/efi
-        mount /dev/disk/by-label/efi /os/boot/efi
+        mount "/dev/$(xda efi)" /os/boot/efi
     fi
+
     mkdir -p /os/installer
-    mount $mount_args /dev/disk/by-label/installer /os/installer
+    if [ "$distro" = windows ]; then
+        mount_ntfs "/dev/$(xda installer)" /os/installer
+    else
+        mount "/dev/$(xda installer)" /os/installer
+    fi
 }
 
 get_dns_list_for_win() {
@@ -6155,7 +6644,7 @@ create_win_set_netconf_script() {
     target=$1
     info "Create win netconf script"
 
-    if is_staticv4 || is_staticv6 || is_need_manual_set_dnsv6; then
+    if is_staticv4 || is_staticv6 || should_add_ipv4_static_dns || should_add_ipv6_static_dns; then
         get_netconf_to mac_addr
         echo "set mac_addr=$mac_addr" >$target
 
@@ -6166,7 +6655,6 @@ create_win_set_netconf_script() {
             cat <<EOF >>$target
 set ipv4_addr=$ipv4_addr
 set ipv4_gateway=$ipv4_gateway
-$(get_dns_list_for_win 4)
 EOF
         fi
 
@@ -6180,8 +6668,15 @@ set ipv6_gateway=$ipv6_gateway
 EOF
         fi
 
+        # 有 ipv4 但需设置 dns 的情况
+        if should_add_ipv4_static_dns; then
+            cat <<EOF >>$target
+$(get_dns_list_for_win 4)
+EOF
+        fi
+
         # 有 ipv6 但需设置 dns 的情况
-        if is_need_manual_set_dnsv6; then
+        if should_add_ipv6_static_dns; then
             cat <<EOF >>$target
 $(get_dns_list_for_win 6)
 EOF
@@ -6306,6 +6801,15 @@ get_cloud_vendor() {
     # busybox blkid 不显示 sr0 的 UUID
     apk add lsblk
 
+    # Manufacturer: Alibaba Cloud
+    # Manufacturer: Tencent Cloud
+    # Manufacturer: Huawei Cloud
+    # Asset Tag: OracleCloud.com
+    # Vendor: Amazon EC2
+    # Manufacturer: Amazon EC2
+    # Asset Tag: Amazon EC2
+    # Asset Tag: HUAWEICLOUD
+
     # http://git.annexia.org/?p=virt-what.git;a=blob;f=virt-what.in;hb=HEAD
     # virt-what 可识别厂商 aws google_cloud alibaba_cloud alibaba_cloud-ebm
     if is_dmi_contains "Amazon EC2" || is_virt_contains aws; then
@@ -6314,16 +6818,16 @@ get_cloud_vendor() {
         echo gcp
     elif is_dmi_contains "OracleCloud"; then
         echo oracle
-    elif is_dmi_contains "7783-7084-3265-9085-8269-3286-77"; then
-        echo azure
-    elif lsblk -o UUID,LABEL | grep -i 9796-932E | grep -iq config-2; then
-        echo ibm
-    elif is_dmi_contains 'Huawei Cloud'; then
+    elif is_dmi_contains 'HUAWEICLOUD'; then
         echo huawei
     elif is_dmi_contains 'Alibaba Cloud'; then
         echo aliyun
     elif is_dmi_contains 'Tencent Cloud'; then
         echo qcloud
+    elif is_dmi_contains "7783-7084-3265-9085-8269-3286-77"; then
+        echo azure
+    elif lsblk -o UUID,LABEL | grep -i 9796-932E | grep -iq config-2; then
+        echo ibm
     fi
 }
 
@@ -6375,6 +6879,13 @@ get_drivers() {
     )
 }
 
+is_xda_non_standard_virtio_scsi() {
+    get_drivers "/sys/class/block/$xda" | grep -q virtio_scsi &&
+        device_path="$(readlink -f "/sys/class/block/$xda" | sed 's,/virtio.*,,')" &&
+        [ -e "$device_path/subsystem_vendor" ] &&
+        ! [ "$(cat "$device_path/subsystem_vendor")" = 0x1af4 ]
+}
+
 get_windows_type_from_windows_drive() {
     local os_dir=$1
 
@@ -6412,13 +6923,13 @@ get_windows_arch_from_windows_drive() {
 }
 
 get_intel_download_url() {
-    local id=$1
+    local page=$1
     local file_regex=$2
 
     if is_in_china; then
-        local url=https://www.intel.cn/content/www/cn/zh/download/$id.html
+        local url=https://www.intel.cn/content/www/cn/zh/download/$page
     else
-        local url=https://www.intel.com/content/www/us/en/download/$id.html
+        local url=https://www.intel.com/content/www/us/en/download/$page
     fi
 
     # 将双引号替换成换行符，使每个链接占一行
@@ -6440,6 +6951,67 @@ apk_add_from_edge() {
 
 apk_del_edge() {
     apk del edge
+}
+
+is_zip_or_exe() {
+    local file=$1
+    local magic
+
+    [ -f "$file" ] || return 1
+
+    magic=$(head -c 2 "$file" | od -An -tx1 | tr -d ' \n' | tr 'A-F' 'a-f')
+    [ "$magic" = 504b ] || [ "$magic" = 4d5a ]
+}
+
+download_from_intel() {
+    local url=$1
+    local file=$2
+
+    # 注意 intel 禁止了 aria2 ua
+    # 2026-12 之前，下载页面使用了 aws waf，要用浏览器通过 js 获取 aws-waf-token cookie 才能下载
+
+    rm -f "$file"
+    if ! { download "$url" "$file" true true && is_zip_or_exe "$file"; }; then
+        rm -f "$file"
+        info "Fallback to browser download"
+        if ! { download_via_browser "$url" "$file" && is_zip_or_exe "$file"; }; then
+            error_and_exit "Downloaded file failed: $url"
+        fi
+    fi
+}
+
+download_from_fedorapeople() {
+    local url=$1
+    local file=$2
+    local can_use_cn_mirror=${3:-false}
+    local grace=${4:-false}
+
+    local skip_browser_download=false
+
+    # aria2 下载，包括用 daocloud 镜像
+    local aria2c_grace=true
+    if download "$url" "$file" $can_use_cn_mirror $aria2c_grace; then
+        return
+    else
+        # anubis 屏蔽了华为云
+        # 此时跳过用浏览器下载
+        if [ $? -eq 10 ]; then
+            skip_browser_download=true
+        fi
+    fi
+
+    # 用浏览器下载
+    if ! $skip_browser_download &&
+        download_via_browser "$url" "$file" &&
+        ! is_anubis "$file"; then
+        return
+    fi
+
+    if $grace; then
+        return 1
+    else
+        error_and_exit "Failed to download $url"
+    fi
 }
 
 install_windows() {
@@ -6466,6 +7038,7 @@ install_windows() {
     . <(wget -O- $confhome/windows-driver-utils.sh)
 
     apk add wimlib
+    modprobe fuse
 
     download $iso /os/windows.iso
     mount -o ro /os/windows.iso /iso
@@ -6843,6 +7416,14 @@ install_windows() {
         drv=/os/drivers
         mkdir_clear "$drv"
 
+        # 自定义驱动
+        add_driver_custom
+
+        # shellcheck disable=SC2154
+        if [ "$no_auto_drivers" = 1 ]; then
+            return
+        fi
+
         # 这里有坑
         # $(get_cloud_vendor) 调用了 cache_dmi_and_virt
         # 但是 $(get_cloud_vendor) 运行在 subshell 里面
@@ -6855,7 +7436,7 @@ install_windows() {
         if is_virt_contains virtio; then
             if [ "$vendor" = aliyun ] && is_nt_ver_ge 6.1 && [ "$arch_wim" = x86_64 ]; then
                 add_driver_aliyun_virtio
-            elif [ "$vendor" = qcloud ] && is_nt_ver_ge 6.1 && [ "$arch_wim" = x86_64 ]; then
+            elif [ "$vendor" = qcloud ] && is_nt_ver_ge 6.0 && { [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; }; then
                 add_driver_qcloud_virtio
             # 未测试是否需要专用驱动
             elif false && [ "$vendor" = huawei ] && is_nt_ver_ge 6.0 && { [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; }; then
@@ -6924,13 +7505,13 @@ install_windows() {
         # 厂商驱动
         case "$vendor" in
         aws)
-            if is_nt_ver_ge 6.1 && { [ "$arch_wim" = x86_64 ] || [ "$arch_wim" = arm64 ]; }; then
+            if { [ "$arch_wim" = x86_64 ] || [ "$arch_wim" = arm64 ]; }; then
                 add_driver_aws
             fi
             ;;
         azure)
             # inf 不限版本，未测试
-            if [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; then
+            if [ "$arch_wim" = x86_64 ]; then
                 add_driver_azure
             fi
             ;;
@@ -6948,9 +7529,6 @@ install_windows() {
             grep -iq 8086 /sys/class/net/e*/device/vendor; then
             add_driver_intel_nic
         fi
-
-        # 自定义驱动
-        add_driver_custom
     }
 
     add_driver_intel_nic() {
@@ -6970,45 +7548,64 @@ install_windows() {
                 # 25.0 比 24.5 只更新了 ProSet 软件，驱动相同
                 # 25.0 有部分文件是 sha256 签名
                 # 24.3 全部文件是 sha1 签名
+
+                # 24.3
                 # https://web.archive.org/web/20250405130938/https://www.intel.com/content/www/us/en/download/15590/29323/intel-network-adapter-driver-for-windows-7-final-release.html
+
+                # 25.0
+                # https://www.intel.com/content/www/us/en/download/15590/intel-network-adapter-driver-for-windows-7-final-release.html
                 echo https://downloadmirror.intel.com/18713/eng/prowin${arch_intel}legacy.exe
                 ;;
-            '8' | '8.1')
-                # 之前有 Intel® Network Adapter Driver for Windows 8* - Final Release ，版本 22.7.1
-                # 但已被删除，原因不明
+            '8' | '8.1' | '2012' | '2012 r2')
+                # 22.7.1
+                # Intel® Network Adapter Driver for Windows 8* - Final Release
                 # https://web.archive.org/web/20250501043104/https://www.intel.com/content/www/us/en/download/16765/intel-network-adapter-driver-for-windows-8-final-release.html
-                # 27.8 有 NDIS63 文件夹，意味着支持 Windows 8
-                # 27.8 相比 22.7.1，可能有些老设备不支持了，但我们不管了
-                echo https://downloadmirror.intel.com/764813/Wired_driver_27.8_${arch_intel}.zip
-                ;;
-            '2012' | '2012 r2')
-                echo https://downloadmirror.intel.com/772074/Wired_driver_28.0_${arch_intel}.zip
+
+                # 27.8
+                # Intel® Network Adapter Driver for Windows 8.1*
+                # https://web.archive.org/web/20261109160707/https://www.intel.com/content/www/us/en/download/17479/intel-network-adapter-driver-for-windows-8-1.html
+
+                # 28.0
+                # Intel® Network Adapter Driver for Windows Server 2012*
+                # https://www.intel.com/content/www/us/en/download/16789/intel-network-adapter-driver-for-windows-server-2012.html
+
+                # 28.0
+                # Intel® Network Adapter Driver for Windows Server 2012 R2*
+                # https://www.intel.com/content/www/us/en/download/17480/intel-network-adapter-driver-for-windows-server-2012-r2.html
+
+                # 27.8 和 28.0 的 NDIS64 文件夹，inf 硬件 id 相同，32 位也是
+                # 因此 28.0 可完全取代 27.8
+
+                # 这里使用 win10 的 28.0 链接，文件和 2012/R2 的相同，而且有 32 位版本
+                # https://www.intel.com/content/www/us/en/download/18293/772070/intel-network-adapter-driver-for-windows-10.html
+                echo https://downloadmirror.intel.com/772070/Wired_driver_28.0_${arch_intel}.zip
                 ;;
             # 2016 2019 2022 2025 win10 win11
             *) case "${arch_intel}" in
                 32)
-                    echo https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_${arch_intel}.zip
+                    # 30.0.1
+                    # https://www.intel.com/content/www/us/en/download/18293/849483/intel-network-adapter-driver-for-windows-10.html
+                    echo https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_32.zip
                     ;;
                 x64)
-                    id=$(
+                    local page
+                    page=$(
                         case "$product_ver" in
-                        10) echo 18293 ;;
-                        11) echo 727998 ;;
-                        2016) echo 18737 ;;
-                        2019) echo 19372 ;;
-                        2022) echo 706171 ;;
-                        2025) echo 838943 ;;
+                        10) echo 18293/intel-network-adapter-driver-for-windows-10.html ;;
+                        11) echo 727998/intel-network-adapter-driver-for-microsoft-windows-11.html ;;
+                        2016) echo 18737/intel-network-adapter-driver-for-windows-server-2016.html ;;
+                        2019) echo 19372/intel-network-adapter-driver-for-windows-server-2019.html ;;
+                        2022) echo 706171/intel-network-adapter-driver-for-windows-server-2022.html ;;
+                        2025) echo 838943/intel-network-adapter-driver-for-windows-server-2025.html ;;
                         esac
                     )
-                    get_intel_download_url "$id" "(Wired_driver|prowin).*${arch_intel}(legacy)?\.(zip|exe)"
+                    get_intel_download_url "$page" "Wired_driver_[0-9\.]+_x64\.zip"
                     ;;
                 esac ;;
             esac
         )
 
-        # 注意 intel 禁止了 aria2 下载
-        # 还使用了 aws waf，要用浏览器通过 js 获取 aws-waf-token cookie 才能下载
-        download_via_browser "$url" $drv/intel.zip
+        download_from_intel "$url" $drv/intel.zip
 
         # inf 可能是 UTF-16 LE？因此用 rg 搜索
         # 用 busybox unzip 解压 win10 驱动时，路径和文件名会粘在一起
@@ -7119,40 +7716,72 @@ EOF
     }
 
     # aws nitro
+    # https://s3.amazonaws.com/ec2-windows-drivers-downloads/
+    # https://s3.cn-north-1.amazonaws.com.cn/ec2-windows-drivers-downloads-cn/
     # https://docs.aws.amazon.com/AWSEC2/latest/WindowsGuide/aws-nvme-drivers.html
     # https://docs.aws.amazon.com/AWSEC2/latest/WindowsGuide/enhanced-networking-ena.html
+    # https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/other-windows-device-drivers.html
     add_driver_aws() {
         info "Add drivers: AWS"
 
-        # 未打补丁的 win7 无法使用 sha256 签名的驱动
-        nvme_ver=$(
-            case "$nt_ver" in
-            6.1) echo 1.3.2 ;; # sha1 签名
-            6.2 | 6.3) echo 1.5.1 ;;
-            *) echo Latest ;;
-            esac
-        )
+        download_and_cp_aws_driver() {
+            local driver_dir=$1
+            local file=$2
+            local ver=$3
 
-        ena_ver=$(
-            case "$nt_ver" in
-            6.1) $support_sha256 && echo 2.2.3 || echo 2.1.4 ;;
-            6.2 | 6.3) echo 2.6.0 ;;
-            *) echo Latest ;;
-            esac
-        )
+            local arch_dir
+            [ "$arch_wim" = arm64 ] && arch_dir=/ARM64 || arch_dir=
 
-        [ "$arch_wim" = arm64 ] && arch_dir=/ARM64 || arch_dir=
+            local unzip_dir=$drv/aws/$driver_dir
+            mkdir -p "$unzip_dir"
+            download "$(get_aws_repo)/${driver_dir}${arch_dir}/$ver/$file" "$drv/aws/$file"
+            unzip -o -d "$unzip_dir" "$drv/aws/$file"
+            cp_drivers "$unzip_dir"
+        }
 
+        # nvme
         # arm64 的 AWSNVMe.zip 已从服务器删除
-        if ! [ "$arch_wim" = arm64 ]; then
-            download "$(get_aws_repo)/NVMe$arch_dir/$nvme_ver/AWSNVMe.zip" $drv/AWSNVMe.zip
-            unzip -o -d $drv/aws/ $drv/AWSNVMe.zip
+        if is_nt_ver_ge 6.1 && [ "$arch_wim" = x86_64 ]; then
+            nvme_ver=$(
+                case "$nt_ver" in
+                6.1) echo 1.3.2 ;; # sha1 签名
+                6.2 | 6.3) echo 1.5.1 ;;
+                *) echo Latest ;;
+                esac
+            )
+            download_and_cp_aws_driver NVMe AWSNVMe.zip "$nvme_ver"
         fi
 
-        download "$(get_aws_repo)/ENA$arch_dir/$ena_ver/AwsEnaNetworkDriver.zip" $drv/AwsEnaNetworkDriver.zip
-        unzip -o -d $drv/aws/ $drv/AwsEnaNetworkDriver.zip
+        # ena
+        # 有 x64 和 amd64
+        if is_nt_ver_ge 6.1; then
+            ena_ver=$(
+                case "$nt_ver" in
+                6.1) $support_sha256 && echo 2.2.3 || echo 2.1.4 ;;
+                6.2 | 6.3) echo 2.6.0 ;;
+                *) echo Latest ;;
+                esac
+            )
+            download_and_cp_aws_driver ENA AwsEnaNetworkDriver.zip "$ena_ver"
+        fi
 
-        cp_drivers $drv/aws
+        # vmclock
+        # 只有 x64，inf 不限系统版本
+        # win8 设备管理器显示的硬件 id 如下
+        # ACPI\VEN_AMZN&DEV_C10C
+        # ACPI\AMZNC10C
+        # *AMZNC10C
+        # win7 下少了第一个，第一个也是 inf 里面匹配的，因此 win7 不会自动安装这个驱动，需要手动安装
+        if [ "$arch_wim" = x86_64 ] && $support_sha256; then
+            # sha256 签名
+            download_and_cp_aws_driver AWSVMClock AWSVMClock.zip Latest
+        fi
+
+        # serial
+        if [ "$arch_wim" = x86_64 ]; then
+            # sha1 签名
+            download_and_cp_aws_driver AWSPCISerialDriver AWSPCISerialDriver.zip Latest
+        fi
     }
 
     # citrix xen
@@ -7224,14 +7853,21 @@ EOF
         cp_drivers $drv/xen/.Drivers
     }
 
-    # citrix xen
+    # 社区版
+    # https://xenbits.xenproject.org/pvdrivers/win/ 未签名
+    # https://github.com/xcp-ng/win-pv-drivers/releases
+
+    # 商业版
     # https://pvupdates.vmd.citrix.com/updates.json 7.2.0.1555
     # https://pvupdates.vmd.citrix.com/updates.v9.json 9.3.3.125
     # https://pvupdates.vmd.citrix.com/autoupdate.v1.json 9.3.3.125
-    # https://pvupdates.vmd.citrix.com/autoupdate.v2.json 9.4.0.146
-    # https://support.citrix.com/s/article/CTX235403-updates-to-xenserver-vm-tools-for-windows-for-xenserver-and-citrix-hypervisor
+    # https://pvupdates.vmd.citrix.com/autoupdate.v2.json 9.6.0.19
+    # https://pvupdates.vmd.citrix.com/ 9.6.0.19
+    # https://www.xenserver.com/downloads 9.6.0.xx
+    # https://docs.xenserver.com/en-us/xenserver/9/vms/windows/vm-tools
+    # https://web.archive.org/web/20230830234619/https://support.citrix.com/article/CTX235403/updates-to-citrix-vm-tools-for-windows-for-xenserver-and-citrix-hypervisor
 
-    # 最高版本
+    # 最高版本?
     # 2012 r2   9.3.1
     # 2012      9.3.0
     # 2008 (r2) 7.2.0.1555
@@ -7267,6 +7903,7 @@ EOF
     # https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/
     add_driver_generic_virtio() {
         info "Add drivers: Generic virtio"
+        mkdir -p "$drv/virtio"
 
         # 要区分 win10 / win11 驱动，虽然他们的 NT 版本号都是 10.0，但驱动文件有区别
         # https://github.com/virtio-win/kvm-guest-drivers-windows/commit/9af43da9e16e2d4bf4ea4663cdc4f29275fff48f
@@ -7331,16 +7968,32 @@ EOF
         local baseurl=https://niceguy.my.id
 
         add_driver_virtio_from_rpm() {
-            # fedorapeople may reject or timeout on some VPS IPs, and DaoCloud may still fetch from it.
-            # The CentOS Stream x86_64 repo publishes this noarch RPM with Windows x86/x64 virtio drivers.
-            local url=https://mirror.stream.centos.org/10-stream/AppStream/x86_64/os/Packages/virtio-win-1.9.45-1.el10.noarch.rpm
-            local cpio_file
+            # fedorapeople 拉黑了华为云，可能有其他厂商也被拉黑
+            # DaoCloud 只支持 ipv4
+            # 因此这里用 rocky 的 virtio-win rpm 作为 fallback，但只有 x86/x64 驱动
+
+            # rocky 的 virtio-win 比 centos 新
+            # https://pkgs.org/download/virtio-win
 
             info "Add drivers: Generic virtio rpm"
+
+            local ROCKY_RELEASEVER=10
+
+            if is_in_china; then
+                local rocky_mirror=https://mirror.nju.edu.cn/rocky
+            else
+                local rocky_mirror=https://dl.rockylinux.org/pub/rocky
+            fi
+            local rocky_mirror_os="$rocky_mirror/$ROCKY_RELEASEVER/AppStream/x86_64/os"
+
+            primary_xml_gz=$(wget -O- "$rocky_mirror_os/repodata/repomd.xml" |
+                grep -Eo 'repodata/[0-9a-f]+-primary.xml.gz' | grep .)
+            virtio_win_rpm_path=$(wget -O- "$rocky_mirror_os/$primary_xml_gz" | zcat |
+                grep -Eo 'Packages/v/virtio-win-[^"]+\.noarch\.rpm' | sort -Vr | head -1 | grep .)
+
+            download "$rocky_mirror_os/$virtio_win_rpm_path" $drv/virtio.rpm
+
             apk add 7zip
-
-            download "$url" $drv/virtio.rpm
-
             mkdir -p $drv/virtio-rpm/stage $drv/virtio-rpm/root
             7z x $drv/virtio.rpm -o$drv/virtio-rpm/stage -y -bb1
             cpio_file=$(find $drv/virtio-rpm/stage -maxdepth 1 -name '*.cpio' | head -1)
@@ -7350,38 +8003,77 @@ EOF
             find $drv/virtio-rpm/root -type f -ipath "*/$virtio_sys/$arch/*.inf" "$@" | grep . >/dev/null ||
                 error_and_exit "Can't find $virtio_sys/$arch drivers in virtio-win rpm."
             cp_drivers $drv/virtio-rpm/root "$@"
+            apk del 7zip
         }
 
         get_latest_virtio_dir() {
             local checksum=$1/stable-virtio/CHECKSUM
-            local dir
+            local can_use_cn_mirror=false
+            local grace=true
 
-            # 直接读取 CHECKSUM 可以兼容 fedorapeople 跳转和提供文件内容的镜像源
-            if dir=$(wget "$checksum" -O- |
-                grep -Eo -m1 'virtio-win-[0-9][^[:space:]]+\.noarch\.rpm' |
+            local ret=1
+            if download_from_fedorapeople "$checksum" "$drv/virtio/checksum" $can_use_cn_mirror $grace >/dev/null &&
+                grep -Eo -m1 'virtio-win-[0-9][^[:space:]]+\.noarch\.rpm' "$drv/virtio/checksum" |
                 sed -E 's,^virtio-win-(.*)\.noarch\.rpm$,archive-virtio/virtio-win-\1,' |
-                grep .); then
-                echo "$dir"
-                return
+                grep .; then
+                ret=0
             fi
-
-            # 保留 Location 解析作为兼容逻辑
-            if dir=$(wget --spider -S "$checksum" 2>&1 >/dev/null |
-                grep -E '^  Location: ' | grep -Ewo -m1 'archive-virtio/virtio-win-[^/]+'); then
-                echo "$dir"
-                return
-            fi
-
-            return 1
+            rm -f "$drv/virtio/checksum"
+            return $ret
         }
 
         case "$nt_ver" in
-        6.0 | 6.1) $support_sha256 &&
-            dir=archive-virtio/virtio-win-0.1.187-1 ||
-            dir=archive-virtio/virtio-win-0.1.173-9 ;;        # vista|w7|2k8|2k8R2
+        6.0 | 6.1)
+            # vista|w7|2k8|2k8R2
+            if is_xda_non_standard_virtio_scsi; then
+                # 甲骨文
+                if $support_sha256; then
+                    dir=archive-virtio/virtio-win-0.1.187-1
+                else
+                    dir=archive-virtio/virtio-win-0.1.173-9
+                fi
+            else
+                # 非甲骨文
+                dir=stable-virtio # sha1
+            fi
+            ;;
         6.2 | 6.3) dir=archive-virtio/virtio-win-0.1.215-2 ;; # w8|w8.1|2k12|2k12R2
         *) dir=archive-virtio ;;
         esac
+
+        # 先获取最新版本号，再下载
+        # 用 stable-virtio 的话国内镜像下载的可能是缓存的旧版
+
+        # anubis 默认策略拉黑了华为云，连验证的机会都没有
+
+        # https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/CHECKSUM
+        # 路径是文件，也会弹出 anubis 验证
+
+        local download_site=fedorapeople
+
+        if [ "$dir" = stable-virtio ] && ! dir=$(get_latest_virtio_dir "$baseurl"); then
+            if false; then
+                # centos/rocky 的 virtio-win 是红帽版 ，缺少 arm64 和 qxldod 驱动
+                if [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; then
+                    add_driver_virtio_from_rpm "$@"
+                    return
+                else
+                    error_and_exit "Failed to get latest virtio-win version."
+                fi
+            else
+                # archlinuxcn 的 virtio-win 是社区版
+                if is_in_china; then
+                    archlinuxcn_mirror=https://mirrors.nju.edu.cn/archlinuxcn
+                else
+                    archlinuxcn_mirror=https://repo.archlinuxcn.org
+                fi
+                download_and_extract_pacman_pkg "$archlinuxcn_mirror/$(uname -m)" archlinuxcn virtio-win \
+                    var/lib/libvirt/images/virtio-win.iso "$drv"
+                mv "$drv/var/lib/libvirt/images/virtio-win.iso" "$drv/virtio-win.iso"
+                rm -rf "${drv:?}/var"
+                download_site=archlinuxcn
+            fi
+        fi
 
         # 如果 dir 包含数字，则是从具体版本号文件夹下载，文件不会更新，可以使用国内镜像
         if [[ "$dir" =~ [0-9] ]]; then
@@ -7391,16 +8083,19 @@ EOF
         fi
 
         # vista|w7|2k8|2k8R2|arm64 要从 iso 获取驱动
-        if [ "$nt_ver" = 6.0 ] || [ "$nt_ver" = 6.1 ] || [ "$arch_wim" = arm64 ]; then
+        # archlinuxcn 的 virtio-win 只有 iso
+        if [ "$nt_ver" = 6.0 ] || [ "$nt_ver" = 6.1 ] || [ "$arch_wim" = arm64 ] ||
+            [ "$download_site" = archlinuxcn ]; then
             virtio_source=iso
         else
             virtio_source=msi
         fi
 
         if [ "$virtio_source" = iso ]; then
-            download $baseurl/$dir/virtio-win.iso $drv/virtio.iso $can_use_cn_mirror
-            mkdir -p $drv/virtio
-            mount -o ro $drv/virtio.iso $drv/virtio
+            if [ "$download_site" = fedorapeople ]; then
+                download_from_fedorapeople $baseurl/$dir/virtio-win.iso $drv/virtio-win.iso $can_use_cn_mirror
+            fi
+            mount -o ro $drv/virtio-win.iso $drv/virtio
 
             # vista 如果安装气动驱动，会报错 windows could not configure one or more system components
             # 2008 安装的气球驱动不能用，需要到硬件管理器重新安装设备才能用，无需更新驱动
@@ -7409,9 +8104,10 @@ EOF
             else
                 cp_drivers $drv/virtio -ipath "*/$virtio_sys/$arch/*" "$@"
             fi
+            umount $drv/virtio
         else
             apk add 7zip file
-            download $baseurl/$dir/virtio-win-gt-$arch_xdd.msi $drv/virtio.msi $can_use_cn_mirror
+            download_from_fedorapeople $baseurl/$dir/virtio-win-gt-$arch_xdd.msi $drv/virtio.msi $can_use_cn_mirror
             match="FILE_*_${virtio_sys}_${arch}*"
             7z x $drv/virtio.msi -o$drv/virtio -i!$match -y -bb1
             (
@@ -7460,11 +8156,88 @@ EOF
     add_driver_qcloud_virtio() {
         info "Add drivers: QCloud virtio"
 
-        # 测试版?
-        # https://mirrors.tencent.com/install/cts/windows/Drivers.zip
+        # 标准型S8 | S8.LARGE8 实例安装 32 位 win10
+        # PE 阶段加载社区版 viostor 驱动后会自动重启
+        # 因此 32 位也需要用腾讯云版驱动
 
+        # 下面的版本以 win10 viostor amd64 inf 为准
+
+        # 58005 没有 32 位
+        # https://mirrors.cloud.tencent.com/install/windows/virtio_64_1.0.9.exe
+
+        # 58007 没有气球驱动
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Win7_Win2008R2.zip                 有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Win8.1_Win2012R2.zip               有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Win10_2016_2019.zip                有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/VirtIO_Win_58007.zip               有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Install_QCloudVirtIO.zip           只有 win10 有 32 位
+        # https://go2tencentcloud-1251783334.cos.accelerate.tencentcos.cn/latest/go2tencentcloud.zip 没有 32 位
+
+        # 58010
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Install_KVMVirtIO.zip           只有 win10 有 32 位，没有气球驱动，netkvm 是社区版
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Install_QCloudVirtIO_new.zip    只有 win10 有 32 位，只有 win10 有气球驱动
+        # https://winpecheck-1251783334.cos.accelerate.tencentcos.cn/Install_QCloudVirtIO_new.zip
+        # https://mirrors.cloud.tencent.com/install/cts/windows/Drivers.zip                       有 32 位，没有气球驱动
+        # https://mirrors.cloud.tencent.com/install/cts/windows/AllTools/Drivers.zip
+
+        # 腾讯云 windows server 2025 系统镜像，驱动是 58010
+
+        # Install_QCloudVirtIO_new.zip 可视为稳定版
+        # 因为 WinPE-Diag.7z\checks\50-DriverCleanup.ps1 用的是 Install_QCloudVirtIO_new.zip
+        # https://mirrors.cloud.tencent.com/install/cts/windows/WinPE-Diag.7z
+
+        # 第 1 步
+        # 从 Drivers.zip 获取 viostor netkvm qxldod 驱动
+        # 里面的 qxldod windows server 驱动和普通 windows 驱动文件相同
+        # XP 文件夹有个中文文件，busybox unzip 解压会报错，因此排除该文件夹
+        download https://mirrors.cloud.tencent.com/install/cts/windows/Drivers.zip $drv/Drivers.zip
+        unzip $drv/Drivers.zip -d $drv/qcloud/
+        unzip $drv/qcloud/Drivers/VirtIO_Win_20250827.zip -d $drv/qcloud/ -x '*/XP/*'
+
+        drivers=$(
+            case "$nt_ver" in
+            6.0)
+                # sha1
+                echo VioStor/Vista_Win2008
+                echo NetKVM/Vista_Win2008
+                # 没有 qxl/qxldod
+                ;;
+            6.1)
+                # sha1
+                echo VioStor/Win7_2008R2
+                echo NetKVM/Win7_Win2008R2
+                # 没有 qxl/qxldod
+                ;;
+            6.2)
+                echo VioStor/Win8_8.1_2012_2012R2
+                echo NetKVM/Win8_Win2012
+                echo qxldod/w8
+                ;;
+            6.3)
+                echo VioStor/Win8_8.1_2012_2012R2
+                echo NetKVM/Win8.1_Win2012R2
+                echo qxldod/w8.1
+                ;;
+            *)
+                echo VioStor/Win10_2016_2019
+                echo NetKVM/Win10_2016_2019
+                echo qxldod/w10
+                ;;
+            esac
+        )
+
+        local dir
+        for dir in $drivers; do
+            cp_drivers "$drv/qcloud/VirtIO_Win_20250827/$dir/$arch"
+        done
+
+        # 第 2 步
+        # 从 virtio_64_1.0.9.exe 获取气球驱动
+        if ! { is_nt_ver_ge 6.1 && [ "$arch_wim" = x86_64 ]; }; then
+            return
+        fi
         apk add 7zip
-        download https://mirrors.tencent.com/install/windows/virtio_64_1.0.9.exe $drv/virtio.exe true
+        download https://mirrors.cloud.tencent.com/install/windows/virtio_64_1.0.9.exe $drv/virtio.exe true
         exclude='$*' # 排除 $PLUGINSDIR
         override=u   # A(u)to rename all
         7z x $drv/virtio.exe -o$drv/qcloud/ -ao$override -x!$exclude
@@ -7491,6 +8264,10 @@ EOF
 
         for old_name in $drivers; do
             part=${old_name%%_*}
+            # 只复制气球驱动
+            if ! [ "$part" = "balloon" ]; then
+                continue
+            fi
             if ! [ "$old_name" = "$part" ]; then
                 find $drv/qcloud/$part -type f -iname "$old_name.*" | while read -r file; do
                     ext="${file##*.}"
@@ -7611,8 +8388,13 @@ EOF
         info "Add drivers: GCP"
 
         # https://packages.cloud.google.com/yuck/repos/google-compute-engine-stable/index
-        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-gvnic-gq-stable/index
-        # 官方镜像的 gvnic 是从 gvnic-gq-stable 获取的，版本低一点，但更稳定?
+        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-gvnic-stable/index
+        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-gga-stable/index
+        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-netkvm-stable/index
+        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-balloon-stable/index
+        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-pvpanic-stable/index
+        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-vioscsi-stable/index
+        # https://packages.cloud.google.com/yuck/repos/google-compute-engine-driver-nvme-stable/index
 
         mkdir -p $drv/gce
         gce_repo=https://packages.cloud.google.com/yuck
@@ -7739,7 +8521,7 @@ EOF
     add_driver_vmd() {
         info "Add drivers: VMD"
 
-        local id=
+        local page=
         for d in /sys/bus/pci/devices/*; do
             if [ "$(cat "$d/vendor" 2>/dev/null)" = "0x8086" ] &&
                 device=$(sed 's/^0x//' "$d/device" 2>/dev/null); then
@@ -7747,7 +8529,7 @@ EOF
                 # v21
                 if [ "$build_ver" -ge 19041 ] &&
                     [ "$device" = "b06f" ]; then
-                    id=920456
+                    page=920456/intel-rapid-storage-technology-driver-installation-software-for-intel-core-ultra-series-3-platforms.html
                     break
 
                 # v20
@@ -7756,7 +8538,7 @@ EOF
                         [ "$device" = "a77f" ] ||
                         [ "$device" = "7d0b" ] ||
                         [ "$device" = "ad0b" ]; }; then
-                    id=849936
+                    page=849936/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-12th-to-15th-gen-platforms.html
                     break
 
                 # v19
@@ -7764,18 +8546,17 @@ EOF
                     { [ "$device" = "9a0b" ] ||
                         [ "$device" = "467f" ] ||
                         [ "$device" = "a77f" ]; }; then
-                    id=849933
+                    page=849933/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-12th-to-13th-gen-platforms.html
                     break
                 fi
             fi
         done
 
-        if [ -n "$id" ]; then
+        if [ -n "$page" ]; then
             local url
-            url=$(get_intel_download_url "$id" "SetupRST\.exe")
+            url=$(get_intel_download_url "$page" "SetupRST\.exe")
+            download_from_intel $url $drv/SetupRST.exe
 
-            # 注意 intel 禁止了 aria2 下载
-            download_via_browser $url $drv/SetupRST.exe
             apk add 7zip
             7z x $drv/SetupRST.exe -o$drv/SetupRST -i!.text
             7z x $drv/SetupRST/.text -o$drv/vmd
@@ -7965,6 +8746,11 @@ EOF
     winpeshl_ini=$(get_path_in_correct_case /wim/Windows/System32/winpeshl.ini)
 
     download $confhome/windows-setup.bat $startnet_cmd
+    sed -i \
+        -e "s/@installer_part_label@/$INSTALLER_PART_LABEL/gi" \
+        -e "s/@BootType@/$(is_efi && echo efi || echo bios)/gi" \
+        $startnet_cmd
+
     # dism 手动释放镜像时用
     # sed -i "s|@image_name@|$image_name|" "$startnet.cmd"
 
@@ -8068,12 +8854,13 @@ EOF
         apk add grub-bios
         # efi 下，强制安装 mbr 引导，需要添加 --target i386-pc
         grub-install --target i386-pc --boot-directory="$(get_path_in_correct_case /os/boot)" /dev/$xda
+        os_part_uuid=$(lsblk "/dev/$(xda os)" -no UUID)
         cat <<EOF >"$(get_path_in_correct_case /os/boot/grub/grub.cfg)"
             set timeout=5
             menuentry "reinstall" {
                 insmod search
                 insmod ntldr
-                search --no-floppy --label --set=root os
+                search --no-floppy --fs-uuid --set=root $os_part_uuid
                 ntldr /$(cd /os && get_path_in_correct_case bootmgr)
             }
 EOF
@@ -8153,11 +8940,16 @@ get_ubuntu_kernel_flavor() {
     # linux-image-virtual = linux-image-6.x-generic
     # linux-image-generic = linux-image-6.x-generic + amd64-microcode + intel-microcode + linux-firmware + linux-modules-extra-generic
 
-    # TODO: ISO virtual-hwe-24.04 不安装 linux-image-extra-virtual-hwe-24.04 不然会花屏
-
     # https://github.com/systemd/systemd/blob/main/src/basic/virt.c
     # https://github.com/canonical/cloud-init/blob/main/tools/ds-identify
     # http://git.annexia.org/?p=virt-what.git;a=blob;f=virt-what.in;hb=HEAD
+
+    is_ubuntu_lts && hwe_suffix=-hwe-$releasever || hwe_suffix=
+
+    if [ "$no_cloud_kernel" = 1 ]; then
+        echo generic$hwe_suffix
+        return
+    fi
 
     # 这里有坑
     # $(get_cloud_vendor) 调用了 cache_dmi_and_virt
@@ -8167,16 +8959,110 @@ get_ubuntu_kernel_flavor() {
     cache_dmi_and_virt
     vendor="$(get_cloud_vendor)"
     case "$vendor" in
-    aws | gcp | oracle | azure | ibm) echo $vendor ;;
+    aws | gcp | oracle | azure | ibm)
+        echo $vendor
+        ;;
     *)
-        is_ubuntu_lts && suffix=-hwe-$releasever || suffix=
-        if is_virt; then
-            echo virtual$suffix
+        # 只有 x86_64 有 vmware 内核
+        # 22.04 在 proposed 里面，我们不使用
+        # 24.04/26.04 在 main 里面
+        # 26.10 目前没有
+        # https://pkgs.org/download/linux-image-vmware
+        # https://packages.ubuntu.com/linux-image-vmware
+        if is_virt_contains vmware &&
+            is_ubuntu_lts &&
+            [ "$(echo "$releasever" | cut -d. -f1)" -ge 24 ] &&
+            [ "$(uname -m)" = x86_64 ]; then
+            echo vmware
+        elif is_virt; then
+            echo virtual$hwe_suffix
         else
-            echo generic$suffix
+            echo generic$hwe_suffix
         fi
         ;;
     esac
+}
+
+is_tencent_cloud() {
+    [ "$(cat /sys/devices/virtual/dmi/id/sys_vendor 2>/dev/null)" = 'Tencent Cloud' ]
+}
+
+add_max_sectors_kb_rule() {
+    local os_dir=$1
+
+    # 普通发行版
+    if [ -d $os_dir/etc/udev/rules.d/ ]; then
+        # 取自腾讯云 ubuntu 26.04 镜像
+        cat <<EOF >$os_dir/etc/udev/rules.d/80-max-sectors-blk.rules
+KERNEL=="vd*[a-z]", ACTION=="add|change", SUBSYSTEM=="block", RUN+="/bin/sh -c '/bin/echo 512 > /sys/%p/queue/max_sectors_kb'"
+EOF
+
+    # alpine
+    elif [ -f $os_dir/etc/mdev.conf ]; then
+        if ! grep -Eq '^vd.*max_sectors_kb' "$os_dir/etc/mdev.conf"; then
+            # shellcheck disable=SC2016
+            sed -Ei \
+                '/^vd\[a-z\]/s,$,; case "$ACTION" in add|change) if [[ "$MDEV" =~ [a-z]$ ]]; then echo 512 >/sys/class/block/$MDEV/queue/max_sectors_kb; fi;; esac,' \
+                "$os_dir/etc/mdev.conf"
+        fi
+    fi
+
+}
+
+set_max_sectors_kb_for_tencent_cloud_liveos() {
+    if is_tencent_cloud; then
+        local block
+        for block in /sys/class/block/vd[a-z]; do
+            if [ -d "$block" ]; then
+                echo 512 >"$block/queue/max_sectors_kb"
+            fi
+        done
+        add_max_sectors_kb_rule /
+        rc-service mdev restart
+        sleep 1
+        # update_part
+    fi
+}
+
+set_max_sectors_kb_for_tencent_cloud_persist() {
+    local os_dir etc_dir
+    if is_tencent_cloud && etc_dir=$({ ls -d /os/etc/ || ls -d /os/*/etc/; } 2>/dev/null); then
+        os_dir=$(dirname $etc_dir)
+        # 重新挂载为读写
+        mount -o remount,rw /os
+
+        # rule
+        add_max_sectors_kb_rule "$os_dir"
+
+        # swap on
+        # dracut 需要大量内存
+        # 防止之前有 swap
+        swapoff -a
+        rm -f $os_dir/swapfile
+        create_swap_if_ram_less_than 2048 $os_dir/swapfile
+
+        # 重新生成 initramfs
+        # debian/ubuntu
+        # 新版本 ubuntu 用的是 dracut，也有 update-initramfs 作为 wrapper
+        if is_have_cmd_on_disk $os_dir update-initramfs; then
+            chroot $os_dir update-initramfs -u -k all
+        # el
+        elif is_have_cmd_on_disk $os_dir dracut; then
+            chroot $os_dir dracut -f --regenerate-all
+        # arch
+        elif is_have_cmd_on_disk $os_dir mkinitcpio; then
+            echo 'FILES+=(/etc/udev/rules.d/80-max-sectors-blk.rules)' \
+                >$os_dir/etc/mkinitcpio.conf.d/80-max-sectors-blk.conf
+            chroot $os_dir mkinitcpio -P
+        # alpine
+        elif is_have_cmd_on_disk $os_dir mkinitfs; then
+            chroot $os_dir mkinitfs
+        fi
+
+        # swap off
+        swapoff -a
+        rm -f $os_dir/swapfile
+    fi
 }
 
 install_redhat_ubuntu() {
@@ -8196,14 +9082,23 @@ install_redhat_ubuntu() {
     # 重新整理 extra，因为grub会处理掉引号，要重新添加引号
     extra_cmdline=''
     for var in $(grep -o '\bextra_[^ ]*' /proc/cmdline | xargs); do
-        if [[ "$var" = "extra_main_disk=*" ]]; then
+        case "$var" in
+        extra_main_disk=*)
             # 重新记录主硬盘
             refind_main_disk
             extra_cmdline="$extra_cmdline extra_main_disk=$main_disk"
-        else
+            ;;
+        extra_dns=*)
+            # 带空格的 DNS 列表会被 grep 截断，下面用完整解析值重新添加
+            ;;
+        *)
             extra_cmdline="$extra_cmdline $(echo $var | sed -E "s/(extra_[^=]*)=(.*)/\1='\2'/")"
-        fi
+            ;;
+        esac
     done
+    if [ -n "$user_dns" ]; then
+        extra_cmdline="$extra_cmdline extra_dns='$user_dns'"
+    fi
 
     # 安装红帽系时，只有最后一个有安装界面显示
     # https://anaconda-installer.readthedocs.io/en/latest/boot-options.html#console
@@ -8238,6 +9133,8 @@ install_redhat_ubuntu() {
             fi
         fi
 
+        installer_part_uuid=$(lsblk "/dev/$(xda installer)" -no UUID)
+
         # 正常写法应该是 ds="nocloud-net;s=https://xxx/" 但是甲骨文云的ds更优先，自己的ds根本无访问记录
         # $seed 是 https://xxx/
         cat <<EOF >$grub_cfg
@@ -8248,7 +9145,7 @@ install_redhat_ubuntu() {
             insmod all_video
             insmod search
             insmod loopback
-            search --no-floppy --label --set=root installer
+            search --no-floppy --fs-uuid --set=root $installer_part_uuid
             loopback loop /ubuntu.iso
             linux (loop)/casper/vmlinuz iso-scan/filename=/ubuntu.iso autoinstall noprompt noeject cloud-config-url=$ks $extra_cmdline extra_kernel=$kernel extra_source_id=$source_id --- $console_cmdline
             initrd (loop)/casper/initrd
@@ -8259,12 +9156,14 @@ EOF
         download $initrd /os/initrd.img
         download $squashfs /os/installer/install.img
 
+        os_part_uuid=$(lsblk "/dev/$(xda installer)" -no UUID)
+
         cat <<EOF >$grub_cfg
         set timeout=5
         menuentry "reinstall" {
             insmod all_video
             insmod search
-            search --no-floppy --label --set=root os
+            search --no-floppy --fs-uuid --set=root $os_part_uuid
             linux /vmlinuz inst.stage2=hd:LABEL=installer:/install.img inst.ks=$ks $extra_cmdline $console_cmdline
             initrd /initrd.img
         }
@@ -8295,6 +9194,9 @@ trans() {
         find_xda
     fi
 
+    # 腾讯云特殊处理
+    set_max_sectors_kb_for_tencent_cloud_liveos
+
     if [ "$distro" != "alpine" ]; then
         setup_web_if_enough_ram
         # util-linux 包含 lsblk
@@ -8302,15 +9204,33 @@ trans() {
         apk add util-linux
     fi
 
-    # dd qemu 切换成云镜像模式，暂时没用到
-    # shellcheck disable=SC2154
-    if [ "$distro" = "dd" ] && [ "$img_type" = "qemu" ]; then
-        # 移到 reinstall.sh ?
-        distro=any
-        cloud_image=1
-    fi
-
-    if is_use_cloud_image; then
+    if [ "$distro" = "dd" ]; then
+        # shellcheck disable=SC2154
+        case "$img_type" in
+        raw | qemu)
+            case "$img_type" in
+            raw)
+                dd_raw_with_extract
+                ;;
+            qemu)
+                create_part
+                download_qcow
+                dd_qcow
+                ;;
+            esac
+            if false; then
+                # linux 扩容后无法轻易缩小，例如 xfs
+                # windows 扩容在 windows 下完成
+                resize_after_install_cloud_image
+            fi
+            if [ -d /configs/cloud-data ]; then
+                modify_os_on_disk nocloud
+            else
+                modify_os_on_disk windows
+            fi
+            ;;
+        esac
+    elif is_use_cloud_image; then
         case "$img_type" in
         qemu)
             create_part
@@ -8337,24 +9257,6 @@ trans() {
             dd_raw_with_extract
             resize_after_install_cloud_image
             modify_os_on_disk linux
-            ;;
-        esac
-    elif [ "$distro" = "dd" ]; then
-        case "$img_type" in
-        raw)
-            dd_raw_with_extract
-            if false; then
-                # linux 扩容后无法轻易缩小，例如 xfs
-                # windows 扩容在 windows 下完成
-                resize_after_install_cloud_image
-            fi
-            if [ -d /configs/cloud-data ]; then
-                modify_os_on_disk nocloud
-            else
-                modify_os_on_disk windows
-            fi
-            ;;
-        qemu) # dd qemu 不可能到这里，因为上面已处理
             ;;
         esac
     else
@@ -8384,6 +9286,11 @@ trans() {
             esac
             ;;
         esac
+    fi
+
+    # 腾讯云特殊处理
+    if ! { [ "$distro" = dd ] || [ "$distro" = nixos ]; }; then
+        set_max_sectors_kb_for_tencent_cloud_persist
     fi
 
     # 需要用到 lsblk efibootmgr ，只要 1M 左右容量
@@ -8418,6 +9325,11 @@ rm -f /etc/runlevels/default/local
 
 # 提取变量
 extract_env_from_cmdline
+
+# 用户指定的主机名/DNS/镜像（extra_hostname / extra_dns / extra_cn_mirror）
+# user_dns 单独保存，因为 trans.sh 内部有 for dns in ... 循环会覆盖 dns
+user_dns=$dns
+cn_mirror=${cn_mirror:-mirror.nju.edu.cn}
 
 # 带参数运行部分
 # 重新下载并 exec 运行新脚本
@@ -8471,6 +9383,7 @@ fi
 # 并防止重复运行
 if ls /configs/frpc.* >/dev/null 2>&1 && ! pidof frpc >/dev/null; then
     info 'run frpc'
+    chmod 600 /configs/frpc.*
     add_community_repo
     apk add frp
     while true; do

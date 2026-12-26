@@ -10,8 +10,12 @@ confhome=https://raw.githubusercontent.com/enamribu/reinstall/main
 confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main
 # confhome_cn=
 
+# 国内软件源镜像主机，可用 --mirror 覆盖
+cn_mirror=mirror.nju.edu.cn
+mirror_custom=
+
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0004
+SCRIPT_VERSION=8E7C1F52-D04A-4B61-9C3E-2F6A1B7D5E90
 
 # 记录要用到的 windows 程序，运行时输出删除 \r
 WINDOWS_EXES='cmd powershell wmic reg diskpart netsh bcdedit mountvol'
@@ -75,6 +79,8 @@ else
 fi
 
 usage_and_exit() {
+    # kali 官网的 202x.x iso 安装后，apt 源是 kali-rolling
+    # 微软商店的 wsl kali，apt 源是 kali-last-snapshot
     cat <<EOF
 Usage: $reinstall_____ anolis      7|8|23
                        opencloudos 8|9|23
@@ -84,14 +90,14 @@ Usage: $reinstall_____ anolis      7|8|23
                        centos      9|10
                        fnos        1
                        fygoos      1
-                       nixos       26.05
-                       fedora      43|44
+                       nixos       26.11
+                       fedora      44|45
                        debian      9|10|11|12|13
-                       opensuse    16.0|tumbleweed
-                       openeuler   20.03|22.03|24.03
-                       alpine      3.21|3.22|3.23|3.24
-                       ubuntu      18.04|20.04|22.04|24.04|26.04 [--minimal]
-                       kali
+                       alpine      3.22|3.23|3.24|3.25
+                       opensuse    16.0|16.1|tumbleweed
+                       kali        last-snapshot|rolling
+                       openeuler   20.03|22.03|24.03|26.09
+                       ubuntu      18.04|20.04|22.04|24.04|26.04|26.10 [--minimal]
                        arch
                        gentoo
                        aosc
@@ -100,6 +106,7 @@ Usage: $reinstall_____ anolis      7|8|23
                        windows     --image-name="windows xxx yyy" --lang=xx-yy
                        windows     --image-name="windows xxx yyy" --iso="http://xxx.com/xxx.iso"
                        netboot.xyz
+                       talos
                        reset
 
        Options:        For Linux/Windows:
@@ -113,9 +120,16 @@ Usage: $reinstall_____ anolis      7|8|23
                        For Windows Only:
                        [--allow-ping]
                        [--rdp-port    PORT]
-                       [--add-driver  INF_OR_DIR]
+                       [--add-driver  INF_OR_DIR]  (only for iso installation)
+                       [--no-auto-drivers]         (only for iso installation)
 
-Manual: https://github.com/bin456789/reinstall
+                       For Linux Only:
+                       [--hostname    HOSTNAME]
+                       [--dns         DNS]        (comma or space separated, applies to install env and final system)
+                       [--mirror      HOST]       (china mirror host, always used, e.g. mirrors.sjtug.sjtu.edu.cn)
+                       [--no-cloud-kernel]         (only for Debian/Ubuntu/Alpine/openSUSE)
+
+       Manual:         https://github.com/bin456789/reinstall
 
 EOF
     exit 1
@@ -160,14 +174,26 @@ error_and_exit() {
     exit 1
 }
 
-show_dd_password_tips() {
-    warn false "
-This password is only used for SSH access to view logs during the installation.
-Password of the image will NOT modify.
+show_dd_tips() {
+    warn false '********** 提醒 Info **********'
+    warn false '用户名/密码/公钥仅用于安装时登录 SSH 查看日志/救砖，不会应用到新系统。'
+    warn false '镜像的用户名/密码/公钥不会被修改。'
+    warn false
+    warn false 'The Username/Password/Public Key is only for SSH login to view logs or rescue the system during installation, it will not be applied to the new system.'
+    warn false 'The Username/Password/Public Key inside the image will NOT be modified.'
+    warn false '**********************************'
+}
 
-密码仅用于安装过程中通过 SSH 查看日志。
-镜像的密码不会被修改。
-"
+show_fnos_tips() {
+    warn false '********** 提醒 Info **********'
+    warn false '用户名/密码/公钥仅用于安装时登录 SSH 查看日志/救砖，不会应用到新系统。'
+    warn false '安装完成后，任何人都可以访问网页面板 http://IP:5666，因此你需要尽快访问它初始化账号密码。'
+    warn false '安装完成后，SSH 服务不会自动开启，你可到网页面板自行开启。'
+    warn false
+    warn false 'The Username/Password/Public Key is only for SSH login to view logs or rescue the system during installation, it will not be applied to the new system.'
+    warn false 'After installation, anyone can access the web panel at http://IP:5666, so you need to visit it to initialize the username and password as soon as possible.'
+    warn false 'After installation, SSH Service will not be automatically enabled. You can enable it from the web panel.'
+    warn false '**********************************'
 }
 
 show_url_in_args() {
@@ -215,12 +241,13 @@ is_in_china() {
 
     if [ -z "$_loc" ]; then
         # www.cloudflare.com/dash.cloudflare.com 国内访问的是美国服务器，而且部分地区被墙
-        # 没有ipv6 www.visa.cn
-        # 没有ipv6 www.bose.cn
-        # 没有ipv6 www.garmin.com.cn
-        # 备用 www.prologis.cn
-        # 备用 www.autodesk.com.cn
-        # 备用 www.keysight.com.cn
+        # 这些都是用 cf cdn 且都有 ipv6 且开通了国内 cdn 节点
+        # initrd-network.sh 里面也有一份，注意一起修改
+        # www.visa.com.cn
+        # www.garmin.com.cn
+        # www.prologis.cn
+        # www.autodesk.com.cn
+        # www.keysight.com.cn
         if ! _loc=$(curl -L http://www.qualcomm.cn/cdn-cgi/trace | grep '^loc=' | cut -d= -f2 | grep .); then
             error_and_exit "Can not get location."
         fi
@@ -249,8 +276,38 @@ is_use_dd() {
     [ "$distro" = dd ]
 }
 
+cp_boot_files_to_dir() {
+    local dir=$1
+
+    cp -f /reinstall-vmlinuz "$dir"
+
+    if is_have_initrd; then
+        cp -f /reinstall-initrd "$dir"
+    fi
+
+    if is_use_firmware; then
+        cp -f /reinstall-firmware "$dir"
+    fi
+}
+
 is_boot_in_separate_partition() {
-    mount | grep -q ' on /boot type '
+    # 只有用到本地引导时才会用到此函数
+    if is_efi || is_in_windows; then
+        error_and_exit 'Should not be here'
+    fi
+
+    if false; then
+        mount | grep -q ' on /boot type ' ||
+            mount | grep -q ' on /limine type ' ||
+            mount | grep -q ' on /boot/limine type '
+    else
+        local mount_point
+        mount_point=$(get_root_of_mount_point_for_path "$target_cfg")
+        if [ -z "$mount_point" ]; then
+            error_and_exit "Mount point not found for $target_cfg"
+        fi
+        [ "$mount_point" != / ]
+    fi
 }
 
 is_os_in_btrfs() {
@@ -278,13 +335,13 @@ umount_all() {
     fi
 }
 
-cp_to_btrfs_root() {
+cp_boot_files_to_btrfs_root() {
     mount_dir=$tmp/reinstall-btrfs-root
     if ! grep -q $mount_dir /proc/mounts; then
         mkdir -p $mount_dir
         mount "$(get_os_part)" $mount_dir -t btrfs -o subvol=/
     fi
-    cp -rf "$@" "$mount_dir"
+    cp_boot_files_to_dir "$mount_dir"
 }
 
 is_host_has_ipv4_and_ipv6() {
@@ -322,6 +379,90 @@ is_port_valid() {
     is_digit "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
+# RFC 1123：每段 1-63 字符，字母数字开头结尾，中间可连字符
+# Linux 主机名上限为 HOST_NAME_MAX=64 字节，超长会设置失败
+is_hostname_valid() {
+    [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]] &&
+        [ "${#1}" -le 64 ]
+}
+
+is_dns_valid() {
+    # IPv4
+    if [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        local n
+        for n in ${1//./ }; do
+            if [ "$n" -gt 255 ] || [[ "$n" == 0[0-9]* ]]; then
+                return 1
+            fi
+        done
+        return 0
+    fi
+    # IPv6（宽松：只允许十六进制和冒号，至多一个 ::，每段 1-4 位十六进制，总段数 ≤8/9）
+    if [[ "$1" =~ ^[0-9a-fA-F:]{2,45}$ ]] && [[ "$1" != *::*::* ]] && [[ "$1" != *:::* ]]; then
+        local IFS=:
+        local -a segs
+        local seg
+        local has_colon2=false
+        [[ "$1" == *::* ]] && has_colon2=true
+        # 无 :: 时首尾不允许出现冒号
+        if ! $has_colon2 && [[ "$1" == :* || "$1" == *: ]]; then
+            return 1
+        fi
+        read -ra segs <<<"$1"
+        local empties=0
+        for seg in "${segs[@]}"; do
+            if [ -z "$seg" ]; then
+                empties=$((empties + 1))
+                continue
+            fi
+            [[ "$seg" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        done
+        # bash read 的空段行为：中间 :: 产生 1 个空段，开头 :: 产生 2 个，结尾 :: 被丢弃
+        if $has_colon2; then
+            case "$1" in
+            ::*)
+                # 开头 ::
+                [ "$empties" -eq 1 ] || [ "$empties" -eq 2 ] && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            *::)
+                # 结尾 ::（read 保留一个尾部空段）
+                { [ "$empties" -eq 0 ] || [ "$empties" -eq 1 ]; } && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            *)
+                # 中间 ::
+                [ "$empties" -eq 1 ] && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            esac
+        else
+            # 无 :: 时必须恰好 8 段
+            [ "$empties" -eq 0 ] && [ "${#segs[@]}" -eq 8 ] && return 0
+        fi
+    fi
+    return 1
+}
+
+# DNS 可用性探测：优先真实查询，退回 TCP 53 连接（所有 DNS 服务器必须支持 TCP）
+# 不用 nslookup：部分平台失败时退出码为 0，会误判
+is_dns_alive() {
+    local server=$1
+    if is_have_cmd dig; then
+        timeout 8 dig +time=3 +tries=1 "@$server" qq.com A +short >/dev/null 2>&1 && return 0
+    fi
+    timeout 8 bash -c "exec 3<>/dev/tcp/$server/53" 2>/dev/null
+}
+
+# 镜像主机校验：只允许主机名，不允许协议、路径、端口
+# 每段 1-63 字符，字母数字开头结尾，至少两段
+is_mirror_valid() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
+}
+
+# 自定义镜像目录探测，仅用于 --mirror，失败不报错
+# 用 range GET 而不是 HEAD，HEAD 在部分镜像被禁用
+is_url_alive() {
+    command curl --insecure -fsL --connect-timeout 8 --max-time 20 -r 0-0 -o /dev/null "$1" >/dev/null 2>&1
+}
+
 get_host_by_url() {
     cut -d/ -f3 <<<$1
 }
@@ -341,8 +482,13 @@ get_function_content() {
 insert_into_file() {
     local file=$1
     local location=$2
-    local regex_to_find=$3
-    shift 3
+    if [ "$location" = head ]; then
+        # shift 3 会报错
+        shift 2
+    else
+        local regex_to_find=$3
+        shift 3
+    fi
 
     if ! [ -f "$file" ]; then
         error_and_exit "File not found: $file"
@@ -353,20 +499,33 @@ insert_into_file() {
         set -- -E
     fi
 
-    line_num=$(grep "$@" -n "$regex_to_find" "$file" | cut -d: -f1)
+    if [ "$location" = head ]; then
+        local bak
+        bak=$(mktemp)
+        if ! { cp "$file" "$bak" && cat - "$bak" >"$file"; }; then
+            error_and_exit "Failed to insert into file: $file"
+        fi
+        rm -f "$bak"
+    else
+        line_num=$(grep "$@" -n "$regex_to_find" "$file" | cut -d: -f1)
 
-    found_count=$(echo "$line_num" | wc -l)
-    if [ ! "$found_count" -eq 1 ]; then
-        return 1
+        found_count=$(echo "$line_num" | wc -l)
+        if [ ! "$found_count" -eq 1 ]; then
+            return 1
+        fi
+
+        case "$location" in
+        before) line_num=$((line_num - 1)) ;;
+        replace)
+            sed -i "${line_num}d" "$file"
+            line_num=$((line_num - 1))
+            ;;
+        after) ;;
+        *) return 1 ;;
+        esac
+
+        sed -i "${line_num}r /dev/stdin" "$file"
     fi
-
-    case "$location" in
-    before) line_num=$((line_num - 1)) ;;
-    after) ;;
-    *) return 1 ;;
-    esac
-
-    sed -i "${line_num}r /dev/stdin" "$file"
 }
 
 test_url() {
@@ -658,7 +817,8 @@ is_virt() {
         if is_in_windows; then
             # https://github.com/systemd/systemd/blob/main/src/basic/virt.c
             # https://sources.debian.org/src/hw-detect/1.159/hw-detect.finish-install.d/08hw-detect/
-            vmstr='VMware|Virtual|Virtualization|VirtualBox|VMW|Hyper-V|Bochs|QEMU|KVM|OpenStack|KubeVirt|innotek|Xen|Parallels|BHYVE'
+            vmstr='VMware|VirtualBox|VMW|Hyper-V|Bochs|QEMU|KVM|OpenStack|KubeVirt|innotek|Xen|HVM|Parallels|BHYVE|OVMF'
+            vmstr+='|virt|Virtual|Virtualization'
             for name in ComputerSystem BIOS BaseBoard; do
                 if wmic $name | grep -Eiw $vmstr; then
                     _is_virt=true
@@ -716,6 +876,9 @@ is_cpu_supports_x86_64_v3() {
     # /proc/cpuinfo 不显示 lzcnt, 可用 abm 代替，但 cygwin 也不显示 abm
     # /proc/cpuinfo 不显示 osxsave, 故用 xsave 代替
 
+    # https://github.com/HenrikBengtsson/x86-64-level/blob/develop/x86-64-level
+
+    # 在 32 位 cygwin 上也能正常识别
     need_flags="avx avx2 bmi1 bmi2 f16c fma movbe xsave"
     had_flags=$(grep -m 1 ^flags /proc/cpuinfo | awk -F': ' '{print $2}')
 
@@ -730,6 +893,10 @@ assert_cpu_supports_x86_64_v3() {
     if ! is_cpu_supports_x86_64_v3; then
         error_and_exit "Could not install $distro $releasever because the CPU does not support x86-64-v3."
     fi
+}
+
+get_http_log_url() {
+    echo "http://IP$([ "${web_port:-80}" = 80 ] || echo :$web_port)$web_path"
 }
 
 # 判断语言字符是否合法，允许全名和缩写
@@ -928,6 +1095,26 @@ is_have_arm64_version() {
     return 1
 }
 
+is_have_32_bit_version() {
+    case "$version" in
+    2008)
+        return
+        ;;
+    vista | 7 | 8 | 8.1)
+        return
+        ;;
+    10)
+        # iot enterprise 曾经有 32 位版本
+        # en_windows_10_iot_enterprise_version_1909_x86_dvd_b62f9c12.iso
+        case "$edition" in
+        'iot enterprise ltsc 2021') return 1 ;;
+        *) return ;;
+        esac
+        ;;
+    esac
+    return 1
+}
+
 find_windows_iso() {
     parse_windows_image_name || error_and_exit "--image-name wrong: $image_name"
     if ! { [ "$version" = 8 ] || [ "$version" = 8.1 ]; } && [ -z "$edition" ]; then
@@ -947,8 +1134,14 @@ find_windows_iso() {
     full_langs="$(lang_convert full_language) $(lang_convert fallback_full_language)"
     full_langs=$(xargs -n 1 <<<"$full_langs" | awk '!seen[$0]++' | xargs)
 
-    case "$basearch" in
-    x86) # 备用，查找功能目前不支持 32 位
+    # 默认 64 位，除非指定了 32 位
+    iso_arch_to_find=$basearch
+    if [ "$bit" = 32 ]; then
+        iso_arch_to_find=x86
+    fi
+
+    case "$iso_arch_to_find" in
+    x86)
         arch_win=x86
         arch_win_vlsc='32-?bit'
         ;;
@@ -1082,6 +1275,14 @@ get_windows_iso_link() {
                 ;;
             esac
             ;;
+        2008 | '2008 r2')
+            case "$edition" in
+            serverweb | serverwebcore) echo _ ;;
+            serverstandard | serverstandardcore) echo _ ;;
+            serverenterprise | serverenterprisecore) echo _ ;;
+            serverdatacenter | serverdatacentercore) echo _ ;;
+            esac
+            ;;
         2012 | '2012 r2' | 2016 | 2019 | 2022 | 2025)
             case "$edition" in
             serverstandard | serverstandardcore) echo _ ;;
@@ -1169,6 +1370,7 @@ get_windows_iso_link() {
     echo "Label vlsc: $label_vlsc"
     echo "Page:       $page_url"
     echo "Languages:  $langs $full_langs"
+    echo "Arch:       $arch_win"
     echo
 
     # 先判断是否能自动查找该版本
@@ -1180,8 +1382,12 @@ get_windows_iso_link() {
         error_and_exit "Not support find this iso. Check if --image-name is wrong. Or set --iso manually."
     fi
 
-    if [ "$basearch" = aarch64 ] && ! is_have_arm64_version; then
+    if [ "$arch_win" = arm64 ] && ! is_have_arm64_version; then
         error_and_exit "No ARM64 iso for this Windows Version or Edition."
+    fi
+
+    if [ "$arch_win" = x86 ] && ! is_have_32_bit_version; then
+        error_and_exit "No 32-bit iso for this Windows Version or Edition."
     fi
 
     if [ -n "$label_msdl" ]; then
@@ -1192,11 +1398,11 @@ get_windows_iso_link() {
 
         curl -L "$page_url" | tr -d '\n' | # 合成一行
             if [[ "$page_url" =~ massgrave.dev ]]; then
-                sed -e 's,<a ,\n<a ,g' -e 's,</a>,</a>\n,g' |         # 使每个 <a></a> 占一行
+                sed -e 's,<a ,\n<a ,g' -e 's,</a>,</a>\n,g' | # 使每个 <a></a> 占一行
                     grep -Ei '\.(iso|img)</a>$' |                     # 找出是 iso 或 img 的行
                     sed -E 's,<a href="?([^" ]+)"?.+>(.+)</a>,\2 \1,' # 提取文件名和链接
             else
-                sed -e 's,<td><strong>,\n<td><strong>,g' -e 's,</a>,</a>\n,g' |   # 使每个镜像占一行
+                sed -e 's,<td><strong>,\n<td><strong>,g' -e 's,</a>,</a>\n,g' | # 使每个镜像占一行
                     grep -Ei '\.(iso|img)</strong>' |                             # 找出是 iso 或 img 的行
                     sed -E 's,<td><strong>([^<]+).+<a href="?([^" ]+)"?.+,\1 \2,' # 提取文件名和链接
             fi |
@@ -1229,26 +1435,72 @@ get_shortest_line_by_field() {
     awk "(NR == 1 || length(\$$field) < length(field)) { line = \$0; field = \$$field } END { print line }"
 }
 
+month_to_mm() {
+    local month="${1,,}"     # 转小写
+    local mon="${month:0:3}" # 取前三个字母
+    local i=0
+    for _mon in jan feb mar apr may jun jul aug sep oct nov dec; do
+        i=$((i + 1))
+        if [ "$mon" = "$_mon" ]; then
+            printf "%02d\n" "$i"
+            return
+        fi
+    done
+    return 1
+}
+
 get_best_windows_iso_line() {
     local lines
     lines=$(cat)
 
-    # 在所有符合的 iso 中
-    # 先选择 win10/11 大版本更新的 (version 26h1) 或者有 sp 版本的 (sp1, windows_8.1_with_update_)
-    # 再选择有日期更新的 (updated_july_2026)
-    # 再选择 vl
-    # 再按版本号排序选择最新版
-
-    # 但是也有例外
+    # 注意
     # zh-cn_windows_server_2019_x64_dvd_19d65722.iso                    2022-11-15
     # cn_windows_server_2019_updated_april_2021_x64_dvd_a6dae187.iso    2021-04-20
+    # zh-cn 这种命名比 cn 新，可以通过此判断
+    # 我们已经在前面是先查找 cc-cc 格式，没找到才查找 cc 格式，因此在这里它们不会同时存在，无需处理
 
-    for key in '(version|sp[0-9]|update)' 'updated' 'vl'; do
-        if grep_lines=$(grep -E "_${key}_" <<<"$lines"); then
-            lines=$grep_lines
-        fi
-    done
+    # 排除 debug 版
+    lines=$(echo "$lines" | grep -Ei -v '_(symbols|debug|debugging|checked)_')
 
+    # 先选择 win10/11 大版本更新的 (version 26h1) 或者有 sp 版本的 (sp1, windows_8.1_with_update_)
+    if grep_lines=$(grep -Ei "_(version_[0-9h]{4}|sp[1-9]|service_pack|with_update)_" <<<"$lines"); then
+        lines=$grep_lines
+    fi
+
+    # 从 _version_26h1_ 字符串中选出最新的版本号
+    local latest_version=
+    if latest_version=$(awk '{print $1}' <<<"$lines" | grep -Eio "_version_[0-9h]{4}_" |
+        cut -d_ -f3 | sort -r | head -1 | grep .); then
+        info "ISO Latest version"
+        echo "$latest_version" >&2
+        lines=$(grep -Fi "_version_${latest_version}_" <<<"$lines")
+    fi
+
+    # 从 _updated_sep_2026_ 字符串中选出最新的日期
+    local latest_yyyymm=
+    local latest_updated_keyword=
+    if updated_keywords=$(awk '{print $1}' <<<"$lines" | grep -Eio '_updated_[a-z]+_[0-9]{4}_'); then
+        for _updated_xxx_20xx_ in $updated_keywords; do
+            IFS=_ read -r _ _ month yyyy <<<"$_updated_xxx_20xx_"
+            # alpine 不支持这种写法
+            # yymm=$(date -d "$month 1 $year" "+%y%m")
+            yyyymm="${yyyy}$(month_to_mm "$month")"
+            if [ -z "$latest_yyyymm" ] || [ "$yyyymm" -gt "$latest_yyyymm" ]; then
+                latest_yyyymm=$yyyymm
+                latest_updated_keyword=$_updated_xxx_20xx_
+            fi
+        done
+        info "ISO Latest date"
+        echo "${latest_yyyymm:0:4}-${latest_yyyymm:4:2}" >&2
+        lines=$(grep -Fi "$latest_updated_keyword" <<<"$lines")
+    fi
+
+    # 优先使用 vl
+    if grep_lines=$(grep -Fi "_vl_" <<<"$lines"); then
+        lines=$grep_lines
+    fi
+
+    # 最后按版本号倒序，选出第一行
     echo "$lines" | sort -Vr | head -1
 }
 
@@ -1340,6 +1592,11 @@ set_var() {
     # IFS= read -r "$1" <<<"$2"
 }
 
+get_daocloud_url() {
+    local url=$1
+    echo "https://files.m.daocloud.io/$(echo "$url" | sed -E 's,^https?://,,i')"
+}
+
 setos() {
     local step=$1
     local distro=$2
@@ -1362,24 +1619,58 @@ setos() {
         fi
     }
 
+    setos_talos() {
+        # 全部网址都没有 ipv6
+        # https://factory.talos.dev/versions
+        # https://api.github.com/repos/siderolabs/talos/releases/latest # 有速率限制
+        # https://github.com/siderolabs/talos/releases/latest
+        # https://github.com/siderolabs/talos/releases/latest/download/sha256sum.txt
+
+        latest_tag=$(curl -i https://github.com/siderolabs/talos/releases/latest |
+            grep '^location:' | awk -F/ '{print $NF}' | tr -d '\r' | grep .)
+
+        # 无论是 github 还是 daocloud 都不支持 ipv6
+        local baseurl=https://github.com/siderolabs/talos/releases/download/$latest_tag
+        if is_in_china; then
+            baseurl=$(get_daocloud_url "$baseurl")
+        fi
+
+        set_osvar vmlinuz "$baseurl/vmlinuz-$basearch_alt"
+        set_osvar initrd "$baseurl/initramfs-$basearch_alt.xz"
+    }
+
     setos_alpine() {
         is_virt && flavour=virt || flavour=lts
 
         # 不要用https 因为甲骨文云arm initramfs阶段不会从硬件同步时钟，导致访问https出错
         if is_in_china; then
-            mirror=http://mirror.nju.edu.cn/alpine/v$releasever
+            # 引导文件固定用南京：modloop 由 busybox wget 下载，UA 是 Wget，
+            # 中科大等站点会以 403 拦截，且 initramfs 内无法修改 UA
+            boot_mirror=http://mirror.nju.edu.cn/alpine/v$releasever
+            # 最终系统是 alpine 时，软件源仍用用户指定镜像；镜像没有 alpine 源则回退南京
+            if [ "$distro" = alpine ]; then
+                mirror=http://$cn_mirror/alpine/v$releasever
+                if [ -n "$mirror_custom" ] &&
+                    ! is_url_alive "$mirror/main/$basearch/APKINDEX.tar.gz"; then
+                    warn false "镜像 $cn_mirror 未收录 alpine 源，改用南京镜像"
+                    mirror=http://mirror.nju.edu.cn/alpine/v$releasever
+                fi
+            else
+                mirror=$boot_mirror
+            fi
         else
-            mirror=http://dl-cdn.alpinelinux.org/alpine/v$releasever
+            boot_mirror=http://cdn.alpinelinux.org/v$releasever
+            mirror=$boot_mirror
         fi
-        set_osvar vmlinuz "$mirror/releases/$basearch/netboot/vmlinuz-$flavour"
-        set_osvar initrd "$mirror/releases/$basearch/netboot/initramfs-$flavour"
-        set_osvar modloop "$mirror/releases/$basearch/netboot/modloop-$flavour"
+        set_osvar vmlinuz "$boot_mirror/releases/$basearch/netboot/vmlinuz-$flavour"
+        set_osvar initrd "$boot_mirror/releases/$basearch/netboot/initramfs-$flavour"
+        set_osvar modloop "$boot_mirror/releases/$basearch/netboot/modloop-$flavour"
         set_osvar repo "$mirror/main"
     }
 
     setos_debian() {
         is_debian_elts() {
-            [ "$releasever" -le 10 ]
+            [ "$releasever" -le 11 ]
         }
 
         if [ "$releasever" -le 9 ] && [ "$basearch" = aarch64 ]; then
@@ -1420,6 +1711,7 @@ Continue?
             if is_in_china; then
                 # https://github.com/tuna/issues/issues/1999
                 # nju 也没同步
+                # debian-elts 和 debian-archive 只有少数站点同步，这里固定用 nju，不跟随 --mirror
                 udeb_mirror=deb.freexian.com/extended-lts
                 deb_mirror=mirror.nju.edu.cn/debian-elts
                 initrd_mirror=mirror.nju.edu.cn/debian-archive/debian
@@ -1433,7 +1725,7 @@ Continue?
             if is_in_china; then
                 # ftp.cn.debian.org 不在国内还严重丢包
                 # https://www.itdog.cn/ping/ftp.cn.debian.org
-                mirror=mirror.nju.edu.cn/debian
+                mirror=$cn_mirror/debian
             else
                 mirror=deb.debian.org/debian # fastly
             fi
@@ -1444,29 +1736,46 @@ Continue?
 
         # 云镜像和 firmware 下载源
         if is_in_china; then
-            cdimage_mirror=https://mirror.nju.edu.cn/debian-cdimage
+            cdimage_mirror=https://$cn_mirror/debian-cdimage
+            # 云镜像必须从 cdimage 下载
+            # 传统安装的 firmware 是可选项，不在 setos 阶段拦截
         else
             cdimage_mirror=https://cdimage.debian.org/images # 在瑞典，不是 cdn
             # cloud.debian.org 同样在瑞典，不是 cdn
         fi
 
-        is_virt && flavour=-cloud || flavour=
-        # debian 10 云内核 vultr efi vnc 没有显示
-        [ "$releasever" -le 10 ] && flavour=
-        # 甲骨文 arm64 cloud 内核 vnc 没有显示
-        [ "$basearch_alt" = arm64 ] && flavour=
+        # kernel
+        if [ "$no_cloud_kernel" = 1 ]; then
+            flavour=
+        else
+            is_virt && flavour=-cloud || flavour=
+
+            # debian 10 云内核 vultr efi vnc 没有显示
+            # 现在改成手动 --no-cloud-kernel 规避
+            # [ "$releasever" -le 10 ] && flavour=
+
+            # 甲骨文 arm64 cloud 内核 vnc 没有显示
+            [ "$basearch_alt" = arm64 ] && flavour=
+        fi
 
         if is_use_cloud_image; then
             # cloud image
-            # https://salsa.debian.org/cloud-team/debian-cloud-images/-/tree/master/config_space/bookworm/files/etc/default/grub.d
-            # cloud 包括各种奇怪的优化，例如不显示 grub 菜单
-            # 因此使用 nocloud
-            if false; then
-                is_virt && ci_type=genericcloud || ci_type=generic
-            else
-                ci_type=nocloud
+            if [ -z "$img" ]; then
+                # https://salsa.debian.org/cloud-team/debian-cloud-images/-/tree/master/config_space/bookworm/files/etc/default/grub.d
+                # cloud 包括各种奇怪的优化，例如不显示 grub 菜单
+                # 因此使用 nocloud
+                if false; then
+                    is_virt && ci_type=genericcloud || ci_type=generic
+                else
+                    ci_type=nocloud
+                fi
+                img=$cdimage_mirror/cloud/$codename/latest/debian-$releasever-$ci_type-$basearch_alt.qcow2
+                # 探测镜像文件本身，避免镜像站禁用目录浏览时误判
+                if [ -n "$mirror_custom" ] && ! is_url_alive "$img"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 debian 云镜像，请换一个镜像或去掉 --mirror"
+                fi
             fi
-            set_osvar img "$cdimage_mirror/cloud/$codename/latest/debian-$releasever-$ci_type-$basearch_alt.qcow2"
+            set_osvar img "$img"
         else
             # 传统安装
             initrd_dir=dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
@@ -1489,8 +1798,9 @@ Continue?
             :
         else
             # 传统安装
+            # 变量名不能叫 hostname，会覆盖用户 --hostname 参数
             if is_in_china; then
-                hostname=mirror.nju.edu.cn
+                kali_hostname=$cn_mirror
             else
                 # http.kali.org (geoip 重定向) 到 kali.download (cf) 或最近的站点
                 # 文档还说 which is guaranteed to be up-to-date
@@ -1498,18 +1808,18 @@ Continue?
                 # 因此这里用 kali.download (cf)
                 # https://www.kali.org/docs/community/kali-linux-mirrors/
                 # https://www.kali.org/docs/general-use/kali-apt-sources/
-                hostname=kali.download
+                kali_hostname=kali.download
             fi
-            codename=kali-rolling
-            mirror=http://$hostname/kali/dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
+            codename=kali-$releasever
+            mirror=http://$kali_hostname/kali/dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
 
             is_virt && flavour=-cloud || flavour=
 
             set_osvar vmlinuz "$mirror/linux"
             set_osvar initrd "$mirror/initrd.gz"
             set_osvar ks "$confhome/debian.cfg"
-            set_osvar deb_mirror "$hostname/kali"
-            set_osvar udeb_mirror "$hostname/kali"
+            set_osvar deb_mirror "$kali_hostname/kali"
+            set_osvar udeb_mirror "$kali_hostname/kali"
             set_osvar codename "$codename"
             set_osvar kernel "linux-image$flavour-$basearch_alt"
             # 缺少 firmware 下载
@@ -1523,50 +1833,77 @@ Continue?
         22.04) codename=jammy ;;
         24.04) codename=noble ;;
         26.04) codename=resolute ;;
+        26.10) codename=stonking ;;
         esac
 
         if is_use_cloud_image; then
             # cloud image
-            if is_in_china; then
-                # 有的源没有 releases 镜像
-                # https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/releases/
-                #   https://unicom.mirrors.ustc.edu.cn/ubuntu-cloud-images/releases/
-                #            https://mirror.nju.edu.cn/ubuntu-cloud-images/releases/
+            if [ -z "$img" ]; then
+                if is_in_china; then
+                    # 有的源没有 releases 镜像
+                    # https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/releases/
+                    #   https://unicom.mirrors.ustc.edu.cn/ubuntu-cloud-images/releases/
+                    #            https://mirror.nju.edu.cn/ubuntu-cloud-images/releases/
 
-                # mirrors.cloud.tencent.com
-                ci_mirror=https://mirror.nju.edu.cn/ubuntu-cloud-images
-            else
-                ci_mirror=https://cloud-images.ubuntu.com
-            fi
-
-            # 以下版本有 minimal 镜像
-            # amd64 所有
-            # arm64 24.04 和以上
-            is_have_minimal_image() {
-                [ "$basearch_alt" = amd64 ] || [ "${releasever%.*}" -ge 24 ]
-            }
-
-            basearch_img=$basearch_alt
-            if [ "$basearch_alt" = amd64 ] && [ "${releasever%.*}" -ge 26 ] && is_cpu_supports_x86_64_v3; then
-                basearch_img=amd64v3
-            fi
-
-            if [ "$minimal" = 1 ]; then
-                if ! is_have_minimal_image; then
-                    error_and_exit "Minimal cloud image is not available for $releasever $basearch_alt."
+                    ci_mirror=https://$cn_mirror/ubuntu-cloud-images
+                else
+                    ci_mirror=https://cloud-images.ubuntu.com
                 fi
-                set_osvar img "$ci_mirror/minimal/releases/$codename/release/ubuntu-$releasever-minimal-cloudimg-$basearch_img.img"
-            else
-                # 用 codename 而不是 releasever，可减少一次跳转
-                set_osvar img "$ci_mirror/releases/$codename/release/ubuntu-$releasever-server-cloudimg-$basearch_img.img"
+
+                # 以下版本有 minimal 镜像
+                # amd64 所有
+                # arm64 24.04 和以上
+                is_have_minimal_image() {
+                    [ "$basearch_alt" = amd64 ] || [ "${releasever%.*}" -ge 24 ]
+                }
+
+                basearch_img=$basearch_alt
+                if [ "$basearch_alt" = amd64 ] && [ "${releasever%.*}" -ge 26 ] && is_cpu_supports_x86_64_v3; then
+                    basearch_img=amd64v3
+                fi
+
+                if [ "$minimal" = 1 ]; then
+                    if ! is_have_minimal_image; then
+                        error_and_exit "Minimal cloud image is not available for $releasever $basearch_alt."
+                    fi
+                    img=$ci_mirror/minimal/releases/$codename/release/ubuntu-$releasever-minimal-cloudimg-$basearch_img.img
+                else
+                    # 用 codename 而不是 releasever，可减少一次跳转
+                    img=$ci_mirror/releases/$codename/release/ubuntu-$releasever-server-cloudimg-$basearch_img.img
+                fi
+
+                # 自定义镜像可能使用旧目录结构 <codename>/<日期>/，先探测，找不到直接报错
+                if [ -n "$mirror_custom" ] && [ "$ci_mirror" = "https://$cn_mirror/ubuntu-cloud-images" ] &&
+                    ! is_url_alive "$img"; then
+                    latest=$(command curl -sL --insecure --connect-timeout 10 --max-time 30 \
+                        "$ci_mirror/$codename/" 2>/dev/null | grep -oE '[0-9]{8}/' | sort -u | tail -1)
+                    alt=
+                    if [ -n "$latest" ]; then
+                        if [ "$minimal" = 1 ]; then
+                            alt=$ci_mirror/$codename/${latest}${codename}-minimal-cloudimg-$basearch_img.img
+                        else
+                            alt=$ci_mirror/$codename/${latest}${codename}-server-cloudimg-$basearch_img.img
+                        fi
+                    fi
+                    if [ -n "$alt" ] && is_url_alive "$alt"; then
+                        img=$alt
+                    else
+                        error_and_exit "镜像 $cn_mirror 未收录该 ubuntu 云镜像，请换一个镜像或去掉 --mirror"
+                    fi
+                fi
             fi
+            set_osvar img "$img"
         else
             # 传统安装
             if is_in_china; then
                 case "$basearch" in
-                "x86_64") mirror=https://mirror.nju.edu.cn/ubuntu-releases/$releasever ;;
-                "aarch64") mirror=https://mirror.nju.edu.cn/ubuntu-cdimage/releases/$releasever/release ;;
+                "x86_64") mirror=https://$cn_mirror/ubuntu-releases/$releasever ;;
+                "aarch64") mirror=https://$cn_mirror/ubuntu-cdimage/releases/$releasever/release ;;
                 esac
+                # 自定义镜像可能没有对应目录，直接报错而不是悄悄换源
+                if [ -n "$mirror_custom" ] && ! is_url_alive "$mirror/"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 ubuntu 安装镜像目录，请换一个镜像或去掉 --mirror"
+                fi
             else
                 case "$basearch" in
                 "x86_64") mirror=https://releases.ubuntu.com/$releasever ;;
@@ -1591,13 +1928,15 @@ Continue?
     setos_arch() {
         if [ "$basearch" = "x86_64" ]; then
             if is_in_china; then
-                mirror=https://mirror.nju.edu.cn/archlinux
+                mirror=https://$cn_mirror/archlinux
             else
-                mirror=https://geo.mirror.pkgbuild.com # geoip
+                # https://archlinux.org/mirrorlist/all/   # 镜像源列表
+                # mirror=https://geo.mirror.pkgbuild.com  # geoip
+                mirror=https://fastly.mirror.pkgbuild.com # cdn
             fi
         else
             if is_in_china; then
-                mirror=https://mirror.nju.edu.cn/archlinuxarm
+                mirror=https://$cn_mirror/archlinuxarm
             else
                 # https 证书有问题
                 mirror=http://mirror.archlinuxarm.org # geoip
@@ -1606,7 +1945,10 @@ Continue?
 
         if is_use_cloud_image; then
             # cloud image
-            set_osvar img "$mirror/images/latest/Arch-Linux-x86_64-cloudimg.qcow2"
+            if [ -z "$img" ]; then
+                img=$mirror/images/latest/Arch-Linux-x86_64-cloudimg.qcow2
+            fi
+            set_osvar img "$img"
         else
             # 传统安装
             case "$basearch" in
@@ -1620,9 +1962,11 @@ Continue?
 
     setos_nixos() {
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/nix-channels
+            mirror=https://$cn_mirror/nix-channels
         else
-            mirror=https://nixos.org/channels
+            # https://nixos.org/channels 没有 ipv6
+            # 且跳转到 https://channels.nixos.org
+            mirror=https://channels.nixos.org
         fi
 
         if is_use_cloud_image; then
@@ -1638,7 +1982,7 @@ Continue?
 
     setos_gentoo() {
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/gentoo
+            mirror=https://$cn_mirror/gentoo
         else
             mirror=https://distfiles.gentoo.org # cdn77
         fi
@@ -1646,19 +1990,22 @@ Continue?
         dir=releases/$basearch_alt/autobuilds
 
         if is_use_cloud_image; then
-            # 使用 systemd 且没有 cloud-init
-            prefix=di-$basearch_alt-console
-            filename=$(curl -L $mirror/$dir/latest-$prefix.txt | grep '.qcow2' | awk '{print $1}' | grep .)
-            file=$mirror/$dir/$filename
-            test_url "$file" 'qemu'
-            set_osvar img "$file"
+            if [ -z "$img" ]; then
+                # 使用 systemd 且没有 cloud-init
+                prefix=di-$basearch_alt-console
+                filename=$(curl -L $mirror/$dir/latest-$prefix.txt | grep '.qcow2' | awk '{print $1}' | grep .)
+                img=$mirror/$dir/$filename
+            fi
+            test_url "$img" 'qemu'
         else
-            prefix=stage3-$basearch_alt-systemd
-            filename=$(curl -L $mirror/$dir/latest-$prefix.txt | grep '.tar.xz' | awk '{print $1}' | grep .)
-            file=$mirror/$dir/$filename
-            test_url "$file" 'tar.xz'
-            set_osvar img "$file"
+            if [ -z "$img" ]; then
+                prefix=stage3-$basearch_alt-systemd
+                filename=$(curl -L $mirror/$dir/latest-$prefix.txt | grep '.tar.xz' | awk '{print $1}' | grep .)
+                img=$mirror/$dir/$filename
+                test_url "$img" 'tar.xz'
+            fi
         fi
+        set_osvar img "$img"
     }
 
     setos_opensuse() {
@@ -1674,34 +2021,35 @@ Continue?
         #          https://mirrors.ustc.edu.cn/opensuse/ports/aarch64/tumbleweed/appliances/
         # https://mirrors.tuna.tsinghua.edu.cn/opensuse/ports/aarch64/tumbleweed/appliances/
 
-        if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/opensuse
-        else
-            mirror=https://downloadcontentcdn.opensuse.org
-        fi
-
-        if [ "$releasever" = tumbleweed ]; then
-            # tumbleweed
-            if [ "$basearch" = aarch64 ]; then
-                dir=ports/aarch64/tumbleweed/appliances
+        if [ -z "$img" ]; then
+            if is_in_china; then
+                mirror=https://$cn_mirror/opensuse
             else
-                dir=tumbleweed/appliances
+                mirror=https://downloadcontentcdn.opensuse.org
             fi
-            file=openSUSE-Tumbleweed-Minimal-VM.$basearch-Cloud.qcow2
-        else
-            # leap
-            dir=distribution/leap/$releasever/appliances
-            case "$releasever" in
-            16.0) file=Leap-$releasever-Minimal-VM.$basearch-Cloud.qcow2 ;;
-            # 16.0) file=Leap-$releasever-Minimal-VM.$basearch-kvm$(if [ "$basearch" = x86_64 ]; then echo '-and-xen'; fi).qcow2 ;;
-            esac
 
-            # https://src.opensuse.org/openSUSE/Leap-Images/src/branch/leap-16.0/kiwi-templates-Minimal/Minimal.kiwi
-            # https://build.opensuse.org/projects/Virtualization:Appliances:Images:openSUSE-Tumbleweed/packages/kiwi-templates-Minimal/files/Minimal.kiwi
-            # 有专门的kvm镜像，openSUSE-Leap-15.5-Minimal-VM.x86_64-kvm-and-xen.qcow2，里面没有cloud-init
-            # file=openSUSE-Leap-15.5-Minimal-VM.x86_64-kvm-and-xen.qcow2
+            if [ "$releasever" = tumbleweed ]; then
+                # tumbleweed
+                if [ "$basearch" = aarch64 ]; then
+                    dir=ports/aarch64/tumbleweed/appliances
+                else
+                    dir=tumbleweed/appliances
+                fi
+                file=openSUSE-Tumbleweed-Minimal-VM.$basearch-Cloud.qcow2
+            else
+                # leap
+                dir=distribution/leap/$releasever/appliances
+                file=Leap-$releasever-Minimal-VM.$basearch-Cloud.qcow2
+                # file=Leap-$releasever-Minimal-VM.$basearch-kvm$(if [ "$basearch" = x86_64 ]; then echo '-and-xen'; fi).qcow2
+
+                # kvm 镜像里面没有 cloud-init
+                # 但不够 Cloud 镜像通用?
+                # https://src.opensuse.org/pool/kiwi-templates-Minimal/src/branch/factory/Minimal.kiwi
+                # https://build.opensuse.org/projects/Virtualization:Appliances:Images:openSUSE-Tumbleweed/packages/kiwi-templates-Minimal/files/Minimal.kiwi
+            fi
+            img=$mirror/$dir/$file
         fi
-        set_osvar img "$mirror/$dir/$file"
+        set_osvar img "$img"
     }
 
     setos_windows() {
@@ -1726,7 +2074,7 @@ Continue?
                     info "get direct link"
                     local iso_name=${iso##*\?}
                     local direct_link
-                    if direct_link=$(curl -L "https://delivery-api.ntriver.org/generate-link?filename=$iso_name" |
+                    if direct_link=$(curl -L -X PUT "https://ntriver.org/api/drive/generate-link?filename=$iso_name" |
                         grep -oE '"url":"[^"]+"' | cut -d: -f2- | tr -d '"' | grep .); then
                         echo "Direct link: $direct_link" >&2
                         iso="$direct_link"
@@ -1794,9 +2142,10 @@ The current machine is $basearch, but it seems the ISO is for $iso_arch. Continu
     # shellcheck disable=SC2154
     setos_dd() {
         # raw 包含 vhd
-        test_url $img 'raw raw.gzip raw.xz raw.zstd raw.tar.gzip raw.tar.xz raw.tar.zstd' img_type
+        test_url $img 'raw raw.gzip raw.xz raw.zstd raw.tar.gzip raw.tar.xz raw.tar.zstd qemu' img_type
 
-        if is_efi; then
+        # 检测 raw 镜像是否有 efi 分区签名
+        if is_efi && [ "$img_type" = raw ]; then
             install_pkg hexdump
 
             # openwrt 镜像 efi part type 不是 esp
@@ -1835,10 +2184,10 @@ Continue with DD?
 
     setos_fnos() {
         # 系统盘大小
-        min=8
-        default=8
-        echo "请输入系统分区大小，最小 $min GB，但可能无法更新系统。"
-        echo "Please input System Partition Size. Minimal is $min GB but may not be able to do system updates."
+        min=10
+        default=64
+        echo "请输入系统分区大小，最小 $min GB，但可能无法更新系统。建议 $default GB。"
+        echo "Please input System Partition Size. Minimal is $min GB but may not be able to do system updates. Recommended is $default GB."
         while true; do
             IFS= read -r -p "Size in GB [$default]: " input
             input=${input:-$default}
@@ -1887,18 +2236,20 @@ Continue with DD?
     }
 
     setos_aosc() {
-        if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/anthon/aosc-os
-        else
-            # 服务器在香港
-            mirror=https://releases.aosc.io
-        fi
+        if [ -z "$img" ]; then
+            if is_in_china; then
+                mirror=https://$cn_mirror/anthon/aosc-os
+            else
+                # 服务器在香港
+                mirror=https://releases.aosc.io
+            fi
 
-        dir=os-$basearch_alt/base
-        file=$(curl -L $mirror/$dir/ | grep -oP 'aosc-os_base_.*?\.tar.xz' |
-            sort -uV | tail -1 | grep .)
-        img=$mirror/$dir/$file
-        test_url $img 'tar.xz'
+            dir=os-$basearch_alt/base
+            file=$(curl -L $mirror/$dir/ | grep -oP 'aosc-os_base_.*?\.tar.xz' |
+                sort -uV | tail -1 | grep .)
+            img=$mirror/$dir/$file
+        fi
+        test_url "$img" 'tar.xz'
         set_osvar img "$img"
     }
 
@@ -1919,52 +2270,59 @@ Continue with DD?
 
         if is_use_cloud_image; then
             # ci
-            if is_in_china; then
+            if [ -z "$img" ]; then
+                if is_in_china; then
+                    case $distro in
+                    centos) ci_mirror="https://$cn_mirror/centos-cloud/centos" ;;
+                    almalinux) ci_mirror="https://$cn_mirror/almalinux/$releasever/cloud/$elarch/images" ;;
+                    rocky) ci_mirror="https://$cn_mirror/rocky/$releasever/images/$elarch" ;;
+                    fedora) ci_mirror="https://$cn_mirror/fedora/releases/$releasever/Cloud/$elarch/images" ;;
+                    esac
+                    # fedora 需要列目录找文件名，保留目录探测
+                    # 其他发行版探测镜像文件本身，避免镜像站禁用目录浏览时误判
+                    if [ -n "$mirror_custom" ] && [ "$distro" = fedora ] &&
+                        ! is_url_alive "$ci_mirror/"; then
+                        error_and_exit "镜像 $cn_mirror 未收录 $distro 云镜像目录，请换一个镜像或去掉 --mirror"
+                    fi
+                else
+                    case $distro in
+                    centos) ci_mirror="https://cloud.centos.org/centos" ;;
+                    almalinux) ci_mirror="https://repo.almalinux.org/almalinux/$releasever/cloud/$elarch/images" ;;
+                    rocky) ci_mirror="https://download.rockylinux.org/pub/rocky/$releasever/images/$elarch" ;;
+                    fedora) ci_mirror="https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/$releasever/Cloud/$elarch/images" ;;
+                    esac
+                fi
                 case $distro in
-                centos) ci_mirror="https://mirror.nju.edu.cn/centos-cloud/centos" ;;
-                almalinux) ci_mirror="https://mirror.nju.edu.cn/almalinux/$releasever/cloud/$elarch/images" ;;
-                rocky) ci_mirror="https://mirror.nju.edu.cn/rocky/$releasever/images/$elarch" ;;
-                fedora) ci_mirror="https://mirror.nju.edu.cn/fedora/releases/$releasever/Cloud/$elarch/images" ;;
-                esac
-            else
-                case $distro in
-                centos) ci_mirror="https://cloud.centos.org/centos" ;;
-                almalinux) ci_mirror="https://repo.almalinux.org/almalinux/$releasever/cloud/$elarch/images" ;;
-                rocky) ci_mirror="https://download.rockylinux.org/pub/rocky/$releasever/images/$elarch" ;;
-                fedora) ci_mirror="https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/$releasever/Cloud/$elarch/images" ;;
-                esac
-            fi
-            case $distro in
-            centos)
-                case $releasever in
-                7)
-                    # CentOS-7-aarch64-GenericCloud.qcow2c 是旧版本
-                    ver=-2211
-                    ci_image=$ci_mirror/$releasever/images/CentOS-$releasever-$elarch-GenericCloud$ver.qcow2c
+                centos)
+                    case $releasever in
+                    7)
+                        # CentOS-7-aarch64-GenericCloud.qcow2c 是旧版本
+                        ver=-2211
+                        img=$ci_mirror/$releasever/images/CentOS-$releasever-$elarch-GenericCloud$ver.qcow2c
+                        ;;
+                    *)
+                        img=$ci_mirror/$releasever-stream/$elarch/images/CentOS-Stream-GenericCloud-$releasever-latest.$elarch.qcow2
+                        ;;
+                    esac
                     ;;
-                *)
-                    # 有 bios 和 efi 镜像
-                    # https://cloud.centos.org/centos/10-stream/x86_64/images/CentOS-Stream-GenericCloud-10-latest.x86_64.qcow2
-                    # https://cloud.centos.org/centos/10-stream/x86_64/images/CentOS-Stream-GenericCloud-x86_64-10-latest.x86_64.qcow2
-                    [ "$elarch" = x86_64 ] &&
-                        ci_image=$ci_mirror/$releasever-stream/$elarch/images/CentOS-Stream-GenericCloud-x86_64-$releasever-latest.$elarch.qcow2 ||
-                        ci_image=$ci_mirror/$releasever-stream/$elarch/images/CentOS-Stream-GenericCloud-$releasever-latest.$elarch.qcow2
-                    ;;
-                esac
-                ;;
-            almalinux) ci_image=$ci_mirror/AlmaLinux-$releasever-GenericCloud-latest.$elarch.qcow2 ;;
-            rocky) ci_image=$ci_mirror/Rocky-$releasever-GenericCloud-Base.latest.$elarch.qcow2 ;;
-            fedora)
-                # 不加 / 会跳转到 https://dl.fedoraproject.org，纯 ipv6 无法访问
-                # curl -L -6 https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/42/Cloud/x86_64/images
-                # curl -L -6 https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/42/Cloud/x86_64/images/
-                filename=$(curl -L $ci_mirror/ | grep -oP "Fedora-Cloud-Base-Generic.*?.qcow2" |
-                    sort -uV | tail -1 | grep .)
-                ci_image=$ci_mirror/$filename
-                ;;
-            esac
+                almalinux) img=$ci_mirror/AlmaLinux-$releasever-GenericCloud-latest.$elarch.qcow2 ;;
+                rocky) img=$ci_mirror/Rocky-$releasever-GenericCloud-Base.latest.$elarch.qcow2 ;;
+                fedora)
+                    # https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/imagelist-fedora
 
-            set_osvar img "$ci_image"
+                    # 不加 / 会跳转到 https://dl.fedoraproject.org，纯 ipv6 无法访问
+                    # curl -L -6 https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/42/Cloud/x86_64/images
+                    # curl -L -6 https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/42/Cloud/x86_64/images/
+                    filename=$(curl -L $ci_mirror/ | grep -oP "Fedora-Cloud-Base-Generic.*?.qcow2" |
+                        sort -uV | tail -1 | grep .)
+                    img=$ci_mirror/$filename
+                    ;;
+                esac
+                if [ -n "$mirror_custom" ] && [ "$distro" != fedora ] && ! is_url_alive "$img"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 $distro 云镜像，请换一个镜像或去掉 --mirror"
+                fi
+            fi
+            set_osvar img "$img"
         else
             # 传统安装
             case $distro in
@@ -2006,18 +2364,19 @@ Continue with DD?
 
         if is_use_cloud_image; then
             # ci
-            install_pkg jq
-            mirror=https://yum.oracle.com
+            if [ -z "$img" ]; then
+                install_pkg jq
+                mirror=https://yum.oracle.com
 
-            [ "$basearch" = aarch64 ] &&
-                template_prefix=ol${releasever}_${basearch}-cloud ||
-                template_prefix=ol${releasever}
-            curl -Lo $tmp/oracle.json $mirror/templates/OracleLinux/$template_prefix-template.json
-            dir=$(jq -r .base_url $tmp/oracle.json)
-            file=$(jq -r .kvm.image $tmp/oracle.json)
-            ci_image=$mirror$dir/$file
-
-            set_osvar img "$ci_image"
+                [ "$basearch" = aarch64 ] &&
+                    template_prefix=ol${releasever}_${basearch}-cloud ||
+                    template_prefix=ol${releasever}
+                curl -Lo $tmp/oracle.json $mirror/templates/OracleLinux/$template_prefix-template.json
+                dir=$(jq -r .base_url $tmp/oracle.json)
+                file=$(jq -r .kvm.image $tmp/oracle.json)
+                img=$mirror$dir/$file
+            fi
+            set_osvar img "$img"
         else
             :
         fi
@@ -2037,24 +2396,37 @@ Continue with DD?
 
     setos_opencloudos() {
         # https://mirrors.opencloudos.tech 不支持 ipv6
-        # https://mirrors.cloud.tencent.com 没有 stream
+
+        # mirrors.cloud.tencent.com 为公网与内网统一域名
+        # https://cloud.tencent.com/document/product/213/8623
         if [ "$releasever" -ge 23 ]; then
-            mirror=https://mirrors.opencloudos.tech/opencloudos-stream/releases
+            mirror=https://mirrors.cloud.tencent.com/opencloudos-stream/releases
         else
             mirror=https://mirrors.cloud.tencent.com/opencloudos
         fi
 
         if is_use_cloud_image; then
             # ci
-            if [ "$releasever" -eq 9 ]; then
-                dir=$releasever/images/qcow2/$basearch
-            else
-                dir=$releasever/images/$basearch
-            fi
+            # https://opencloudos.org/api/v1/iso-releases/published
+            if [ -z "$img" ]; then
+                if [ "$releasever" -eq 9 ]; then
+                    dir=$releasever/images/qcow2/$basearch
+                else
+                    dir=$releasever/images/$basearch
+                fi
 
-            file=$(curl -L $mirror/$dir/ | grep -oP 'OpenCloudOS.*?\.qcow2' |
-                sort -uV | tail -1 | grep .)
-            set_osvar img "$mirror/$dir/$file"
+                # 新版镜像移入版本号子目录，如 20260804.2/OpenCloudOS-*.qcow2
+                version=$(curl -L $mirror/$dir/ | grep -oP '\d+\.\d+(?=/")' |
+                    sort -uV | tail -1)
+                if [ -n "$version" ]; then
+                    dir=$dir/$version
+                fi
+
+                file=$(curl -L $mirror/$dir/ | grep -oP 'OpenCloudOS.*?\.qcow2' |
+                    sort -uV | tail -1 | grep .)
+                img=$mirror/$dir/$file
+            fi
+            set_osvar img "$img"
         else
             :
         fi
@@ -2064,19 +2436,28 @@ Continue with DD?
         mirror=https://mirrors.openanolis.cn/anolis
         if is_use_cloud_image; then
             # ci
-            dir=$releasever/isos/GA/$basearch
-            [ "$releasever" -ge 23 ] &&
-                filename='AnolisOS.*?\.qcow2' ||
-                filename='AnolisOS.*?-ANCK\.qcow2'
-            file=$(curl -L $mirror/$dir/ | grep -oP "$filename" |
-                sort -uV | tail -1 | grep .)
-            set_osvar img "$mirror/$dir/$file"
+            if [ -z "$img" ]; then
+                dir=$releasever/isos/GA/$basearch
+                [ "$releasever" -ge 23 ] &&
+                    filename='AnolisOS.*?\.qcow2' ||
+                    filename='AnolisOS.*?-ANCK\.qcow2'
+                file=$(curl -L $mirror/$dir/ | grep -oP "$filename" |
+                    sort -uV | tail -1 | grep .)
+                img=$mirror/$dir/$file
+            fi
+            set_osvar img "$img"
         else
             :
         fi
     }
 
     setos_openeuler() {
+        is_lts() {
+            IFS=. read -r major minor <<<"$releasever"
+            ((major % $([ "$major" -le 24 ] && echo 2 || echo 4) == 0)) &&
+                [ "$minor" = 03 ]
+        }
+
         if is_in_china; then
             mirror=https://repo.openeuler.openatom.cn
         else
@@ -2084,9 +2465,16 @@ Continue with DD?
         fi
         if is_use_cloud_image; then
             # ci
-            name=$(curl -L "$mirror/" | grep -oE "openEuler-$releasever(-LTS)?(-SP[0-9])?" |
-                sort -uV | tail -1 | grep .)
-            set_osvar img "$mirror/$name/virtual_machine_img/$basearch/$name-$basearch.qcow2.xz"
+            if [ -z "$img" ]; then
+                if is_lts; then
+                    name=$(curl -L "$mirror/" | grep -oE "openEuler-$releasever-LTS(-SP[0-9])?" |
+                        sort -uV | tail -1 | grep .)
+                else
+                    name="openEuler-$releasever"
+                fi
+                img=$mirror/$name/virtual_machine_img/$basearch/$name-$basearch.qcow2.xz
+            fi
+            set_osvar img "$img"
         else
             :
         fi
@@ -2151,21 +2539,22 @@ verify_os_name() {
         'oracle      8|9|10' \
         'fnos        1' \
         'fygoos      1' \
-        'fedora      43|44' \
-        'nixos       26.05' \
+        'fedora      44|45' \
+        'nixos       26.11' \
         'debian      9|10|11|12|13' \
-        'opensuse    16.0|tumbleweed' \
-        'alpine      3.21|3.22|3.23|3.24' \
-        'openeuler   20.03|22.03|24.03' \
-        'ubuntu      18.04|20.04|22.04|24.04|26.04' \
+        'opensuse    16.0|16.1|tumbleweed' \
+        'alpine      3.22|3.23|3.24|3.25' \
+        'openeuler   20.03|22.03|24.03|26.09' \
+        'ubuntu      18.04|20.04|22.04|24.04|26.04|26.10' \
+        'kali        last-snapshot|rolling' \
         'redhat' \
-        'kali' \
         'arch' \
         'gentoo' \
         'aosc' \
         'windows' \
         'dd' \
         'netboot.xyz' \
+        'talos' \
         'reset'; do
         read -r ds vers <<<"$os"
         vers_=${vers//\./\\\.}
@@ -2195,18 +2584,6 @@ verify_os_args() {
     dd) [ -n "$img" ] || error_and_exit "dd need --img." ;;
     redhat) [ -n "$img" ] || error_and_exit "redhat need --img." ;;
     windows) [ -n "$image_name" ] || error_and_exit "Install Windows need --image-name." ;;
-    esac
-
-    # 用户名/密码/证书相关
-    case "$distro" in
-    netboot.xyz)
-        [ -z "$username" ] || error_and_exit "not support set username for $distro."
-        [ -z "$password" ] || error_and_exit "not support set password for $distro."
-        [ -z "$ssh_keys" ] || error_and_exit "not support set ssh key for $distro."
-        ;;
-    windows)
-        [ -z "$ssh_keys" ] || error_and_exit "not support set ssh key for $distro."
-        ;;
     esac
 
     # 不能同时使用证书和密码
@@ -2263,9 +2640,10 @@ install_pkg() {
         unset USE
         case $cmd in
         ar)
-            case "$pkg_mgr" in
-            *) pkg="binutils" ;;
-            esac
+            pkg="binutils"
+            ;;
+        kexec)
+            pkg="kexec-tools"
             ;;
         xz)
             case "$pkg_mgr" in
@@ -2442,7 +2820,7 @@ is_valid_ram_size() {
 check_ram() {
     ram_standard=$(
         case "$distro" in
-        netboot.xyz) echo 0 ;;
+        netboot.xyz | talos) echo 0 ;;
         alpine | debian | kali | dd) echo 256 ;;
         arch | gentoo | aosc | nixos | windows) echo 512 ;;
         redhat | centos | almalinux | rocky | fedora | oracle | ubuntu | anolis | opencloudos | openeuler) echo 1024 ;;
@@ -2468,16 +2846,19 @@ check_ram() {
     if is_in_windows; then
         ram_size=$(wmic memorychip get capacity | awk -F= '{sum+=$2} END {if(sum>0) print sum/1024/1024}')
     else
-        # lsmem最准确但 centos7 arm 和 alpine 不能用，debian 9 util-linux 没有 lsmem
+        # lsmem 最准确但 centos7 arm 和 archlinux arm 不能用，debian 9 util-linux 没有 lsmem
         # arm 24g dmidecode 显示少了128m
-        # arm 24g lshw 显示23BiB
+        # arm 24g lshw 显示 23GiB?
         # ec2 t4g arm alpine 用 lsmem 和 dmidecode 都无效，要用 lshw，但结果和free -m一致，其他平台则没问题
         install_pkg lsmem
         ram_size=$(lsmem -b 2>/dev/null | grep 'Total online memory:' | awk '{ print $NF/1024/1024 }')
 
         if ! is_valid_ram_size "$ram_size"; then
             install_pkg dmidecode
-            ram_size=$(dmidecode -t 17 | grep "Size.*[GM]B" | awk '{if ($3=="GB") s+=$2*1024; else s+=$2} END {if(s>0) print s}')
+            # centos 7 是 GB
+            # alpine 是 GiB
+            ram_size=$(dmidecode -t memory | grep -E "Size.*[GB|GiB|MiB|MB]" |
+                awk '{if ($3=="GB" || $3=="GiB") s+=$2*1024; else s+=$2} END {if(s>0) print s}')
         fi
 
         if ! is_valid_ram_size "$ram_size"; then
@@ -2553,25 +2934,51 @@ is_need_boot_vmlinuz() {
     ! { is_netboot_xyz && is_efi; }
 }
 
+get_local_bootloader_type() {
+    if [ -z "$_bootloader_type" ]; then
+        find_main_disk
+
+        # 各发行版不一定自带 strings hexdump xxd od 命令
+
+        # 先装 limine 后装 grub，mbr 前部分依然有 LIMINE 标记
+        # 因此改成判断 mbr 尾部
+        # debian/ubuntu 的 GRUB 标记在偏移 384/392，rhel 系在 378，所以尾部范围要足够大
+        if { is_have_cmd grub-mkconfig || is_have_cmd grub2-mkconfig; } &&
+            head -c 446 /dev/$xda | tail -c 128 | grep -a -Fq GRUB; then
+            _bootloader_type="grub"
+
+        elif is_have_cmd limine &&
+            head -c 446 /dev/$xda | grep -a -Fq LIMINE; then
+            _bootloader_type="limine"
+
+        elif is_have_cmd extlinux || is_have_cmd syslinux; then
+            _bootloader_type="extlinux"
+
+        else
+            error_and_exit "Unknown bootloader type."
+        fi
+    fi
+    echo "$_bootloader_type"
+}
+
 # 只有 linux bios 是用本机的 grub/extlinux
-is_use_local_grub_extlinux() {
+is_use_local_bootloader() {
     is_need_boot_vmlinuz && ! is_in_windows && ! is_efi
 }
 
 is_use_local_grub() {
-    is_use_local_grub_extlinux && is_mbr_using_grub
+    is_use_local_bootloader && [ "$local_bootloader_type" = "grub" ]
+}
+
+is_use_local_limine() {
+    is_use_local_bootloader && [ "$local_bootloader_type" = "limine" ]
 }
 
 is_use_local_extlinux() {
-    is_use_local_grub_extlinux && ! is_mbr_using_grub
+    is_use_local_bootloader && [ "$local_bootloader_type" = "extlinux" ]
 }
 
 # 软 raid 时 xda 可能不是引导盘，以后再修正
-is_mbr_using_grub() {
-    find_main_disk
-    # 各发行版不一定自带 strings hexdump xxd od 命令
-    head -c 440 /dev/$xda | grep -a -iq 'GRUB'
-}
 
 to_upper() {
     tr '[:lower:]' '[:upper:]'
@@ -2643,6 +3050,7 @@ is_administrator_username() {
 }
 
 prompt_username() {
+    echo >&2
     info "prompt username"
 
     if [ "$distro" = windows ]; then
@@ -2651,8 +3059,9 @@ prompt_username() {
         default_username=root
     fi
 
-    warn false "Set username, leave blank to use $default_username"
     warn false "设置用户名，不填写则使用 $default_username"
+    warn false "Set username, leave blank will use $default_username"
+
     IFS= read -r -p "Username: " username
     username="$(printf "%s" "$username" | trim)"
 
@@ -2663,9 +3072,12 @@ prompt_username() {
 }
 
 prompt_password() {
+    echo >&2
     info "prompt password"
-    warn false "Set password, leave blank to use a random password."
+
     warn false "设置密码，不填写则使用随机密码"
+    warn false "Set password, leave blank will use a random password"
+
     while true; do
         IFS= read -r -p "Password: " password
         if [ -n "$password" ]; then
@@ -2750,7 +3162,7 @@ save_password() {
     fi
 
     # windows
-    if [ "$distro" = windows ] || [ "$distro" = dd ]; then
+    if [ "$distro" = windows ]; then
         install_pkg iconv
 
         # 要分两行写，因为 echo "$(xxx)" 返回值始终为 0，出错也不会中断脚本
@@ -2760,6 +3172,47 @@ save_password() {
 
         base64=$(printf '%s' "${password}AdministratorPassword" | iconv -f UTF-8 -t UTF-16LE | base64 -w 0 | grep .)
         echo "$base64" >"$dir/password-windows-administrator-base64"
+    fi
+}
+
+get_all_disks() {
+    # shellcheck disable=SC2010
+    ls /sys/block/ | grep -Ev '^(loop|sr|nbd)'
+}
+
+is_use_kexec() {
+    if is_in_windows; then
+        return 1
+    fi
+
+    [ "$use_kexec" = 1 ] || is_in_liveos
+}
+
+is_in_liveos() {
+    if [ -z "$_is_in_liveos" ]; then
+        _is_in_liveos=false
+        read -r c1 _ c3 _ c5 _ <<<"$(mount | grep ' on / type ')"
+        if [ "$c3" = / ] && [ "$c1" = "$c5" ]; then
+            _is_in_liveos=true
+        fi
+    fi
+
+    $_is_in_liveos
+}
+
+select_xda_from_list() {
+    info "Select disk"
+    {
+        echo 'Available disks:'
+        echo '-----'
+        printf '%s\n' "$@"
+        echo '-----'
+    } >&2
+    read -r -p "Select a disk to install: " xda
+    # 去除 /dev/ 前缀
+    xda=${xda##*/dev/}
+    if ! { printf '%s\n' "$@" | grep -Fqx "$xda" && [ -b "/dev/$xda" ]; }; then
+        error_and_exit "Invalid Disk."
     fi
 }
 
@@ -2794,16 +3247,28 @@ find_main_disk() {
 
             install_pkg lsblk
             # lvm 显示的是 /dev/mapper/xxx-yyy，再用第二条命令得到sda
-            mapper=$(mount | awk '$3=="/" {print $1}' | grep .)
-            xdas=$(lsblk -rn --inverse $mapper | grep -w disk | awk '{print $1}' | sort -u | grep .)
 
-            # 注意 wc -l 的坑
-            # wc -l <<<"" 输出 1
-
-            # 检测主硬盘是否横跨多个磁盘
-            if [ "$(wc -l <<<"$xdas")" -eq 1 ]; then
-                xda=$xdas
+            if is_in_liveos; then
+                # 即使只有一个硬盘，也要让用户确认
+                # 因为 LiveOS 下可能缺少驱动导致主硬盘不在此列表中
+                xdas=$(get_all_disks)
+                select_xda_from_list $xdas
             else
+                mapper=$(mount | awk '$3=="/" {print $1}' | grep .)
+                xdas=$(lsblk -rn --inverse "$mapper" | grep -w disk | awk '{print $1}' | sort -u)
+
+                # 注意
+                # wc -l <<<"" 输出 1
+                # printf 1 | wc -l 输出 0
+                # grep -c . 匹配到 0 行时命令返回值为 1
+
+                # 检测主硬盘是否横跨多个磁盘
+                case "$(grep -c . <<<"$xdas" || true)" in
+                0) error_and_exit "Main disk not found." ;;
+                1) xda=$xdas ;;
+                *) select_xda_from_list $xdas ;;
+                esac
+
                 # vultr 官网新建数据盘时有写，部分地区的实例，不能从数据盘启动
                 # 实测 nvram 可写入数据盘的条目但不生效，手动安装 debian 到此硬盘，nvram 也不生效
                 # 从 bios 手动选择数据盘的 efi 文件才能启动
@@ -2819,14 +3284,6 @@ find_main_disk() {
                 # 因为 hd1 还没“醒”，GRUB 自然无法拼凑出完整的 md1 阵列，导致无法识别文件系统。
 
                 # 使用 nativedisk 可以强制 grub 识别所有硬盘?
-                info false "Multiple disks found for root partition:"
-                echo '-----'
-                printf "%s\n" "$xdas"
-                echo '-----'
-                read -r -p "Select a disk to install: " xda
-                if ! grep -Fqx "$xda" <<<"$xdas"; then
-                    error_and_exit "Invalid Input."
-                fi
             fi
         fi
 
@@ -2854,7 +3311,7 @@ find_main_disk() {
         ! grep -Eix '[0-9a-f-]{36}' <<<"$main_disk"; then
         error_and_exit "Disk ID is invalid: $main_disk"
     fi
-}
+} >&2
 
 is_found_ipv4_netconf() {
     [ -n "$ipv4_mac" ] && [ -n "$ipv4_addr" ] && [ -n "$ipv4_gateway" ]
@@ -3248,7 +3705,7 @@ install_grub_linux_efi() {
         fedora_ver=$(get_latest_distro_releasever fedora)
 
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/fedora
+            mirror=https://$cn_mirror/fedora
         else
             mirror=https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux
         fi
@@ -3256,7 +3713,7 @@ install_grub_linux_efi() {
         curl -Lo $tmp/$grub_efi $mirror/releases/$fedora_ver/Everything/$basearch/os/EFI/BOOT/$grub_efi
     else
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/opensuse
+            mirror=https://$cn_mirror/opensuse
         else
             mirror=https://downloadcontentcdn.opensuse.org
         fi
@@ -3275,16 +3732,23 @@ download_and_extract_apk() {
     local extract_dir=$3
 
     install_pkg tar xz
-    is_in_china && mirror=http://mirror.nju.edu.cn/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
-    package_apk=$(curl -L $mirror/v$alpine_ver/main/$basearch/ | grep -oP "$package-[^-]*-[^-]*\.apk" | sort -u)
-    if ! [ "$(wc -l <<<"$package_apk")" -eq 1 ]; then
-        error_and_exit "find no/multi apks."
+    is_in_china && mirror=http://$cn_mirror/alpine || mirror=https://cdn.alpinelinux.org
+    # 自定义镜像可能没有 alpine 源（如北大），回退南京
+    if [ -n "$mirror_custom" ] && [ "$mirror" = "http://$cn_mirror/alpine" ] &&
+        ! is_url_alive "$mirror/v$alpine_ver/main/$basearch/APKINDEX.tar.gz"; then
+        warn false "镜像 $cn_mirror 未收录 alpine 源，改用南京镜像"
+        mirror=http://mirror.nju.edu.cn/alpine
     fi
+    # 从 APKINDEX 取文件名，不抓 HTML 目录列表：部分镜像（如 ustc）列表分页会漏包
+    apk_file=$(curl -sL $mirror/v$alpine_ver/main/$basearch/APKINDEX.tar.gz |
+        tar xzO APKINDEX |
+        awk -F: -v p="$package" '$1=="P"{name=$2} $1=="V"{if(name==p){print name"-"$2".apk"; exit}}')
+    [ -n "$apk_file" ] || error_and_exit "find no apks."
     mkdir -p "$extract_dir"
 
     # 屏蔽警告
     tar 2>&1 | grep -q BusyBox && tar_args= || tar_args=--warning=no-unknown-keyword
-    curl -L "$mirror/v$alpine_ver/main/$basearch/$package_apk" | tar xz $tar_args -C "$extract_dir"
+    curl -L "$mirror/v$alpine_ver/main/$basearch/$apk_file" | tar xz $tar_args -C "$extract_dir"
 }
 
 install_grub_win() {
@@ -3315,9 +3779,9 @@ install_grub_win() {
 
     # grub 对应的 alpine 版本
     case "$grub_ver" in
-    2.06) local alpine_ver=3.19 ;;
-    2.12) local alpine_ver=3.23 ;;
     2.14) local alpine_ver=3.24 ;;
+    2.12) local alpine_ver=3.23 ;;
+    2.06) local alpine_ver=3.19 ;;
     esac
 
     # grub 架构名和对应的 alpine 包名
@@ -3359,9 +3823,10 @@ install_grub_win() {
     fi
 
     # 设置 grub 包含的模块
-    # 原系统是 windows，因此不需要 ext2 lvm xfs btrfs
-    grub_modules+=" normal minicmd serial ls echo test cat reboot halt linux chain search all_video configfile"
-    grub_modules+=" scsi part_msdos part_gpt fat ntfs ntfscomp lzopio xzio gzio zstd"
+    # 原系统是 windows，因此不需要 ext2 lvm xfs btrfs 模块
+    # vmlinuz/initramfs 不需要 grub 解压，因此不需要 lzopio xzio gzio zstd 模块
+    grub_modules="normal minicmd serial ls echo test cat reboot halt linux chain search all_video configfile"
+    grub_modules+=" scsi part_msdos part_gpt fat ntfs ntfscomp"
     if ! is_efi; then
         grub_modules+=" biosdisk linux16"
     fi
@@ -3391,7 +3856,7 @@ install_grub_win() {
         if false; then
             # g2ldr.mbr
             # 部分国内机无法访问 ftp.cn.debian.org
-            is_in_china && host=mirror.nju.edu.cn || host=deb.debian.org
+            is_in_china && host=$cn_mirror || host=deb.debian.org
             curl -LO http://$host/debian/tools/win32-loader/oldstable/win32-loader.exe
             7z x win32-loader.exe 'g2ldr.mbr' -o$tmp/win32-loader -r -y -bso0
             find $tmp/win32-loader -name 'g2ldr.mbr' -exec cp {} /cygdrive/$c/ \;
@@ -3426,26 +3891,63 @@ install_grub_win() {
     fi
 }
 
-find_grub_extlinux_cfg() {
-    dir=$1
-    filename=$2
-    keyword=$3
+get_root_of_mount_point_for_path() {
+    local path="$1"
 
-    # 当 ln -s /boot/grub /boot/grub2 时
-    # find /boot/ 会自动忽略 /boot/grub2 里面的文件
-    cfgs=$(
-        # 只要 $dir 存在
-        # 无论是否找到结果，返回值都是 0
-        find $dir \
-            -type f -name $filename \
-            -exec grep -E -l "$keyword" {} \;
+    if ! [ -e "$path" ]; then
+        error_and_exit "Path not found: $path"
+    fi
+
+    df "$path" | tail -1 | awk '{print $6}' | grep .
+}
+
+find_local_bootloader_cfg() {
+    search_files=$(
+        case "$local_bootloader_type" in
+        grub)
+            echo /boot/grub/grub.cfg
+            echo /boot/grub2/grub.cfg
+            ;;
+        limine)
+            echo /boot/limine/limine.conf
+            echo /boot/limine.conf
+            echo /limine/limine.conf
+            echo /limine.conf
+            ;;
+        extlinux)
+            echo /boot/extlinux.conf
+            ;;
+        *)
+            error_and_exit "Unsupported bootloader type: $local_bootloader_type"
+            ;;
+        esac
     )
 
-    count="$(wc -l <<<"$cfgs")"
+    local found_files
+
+    local file
+    for file in $search_files; do
+        if [ -f "$file" ]; then
+            # 有的机器 /boot/grub /boot/grub2 是另一个的链接
+            file=$(readlink -f "$file")
+            if [ -z "$found_files" ]; then
+                found_files="$file"
+            else
+                found_files+=$'\n'"$file"
+            fi
+        fi
+    done
+
+    found_files=$(echo "$found_files" | sort -u)
+
+    # found_files 为空时 grep -c . 返回值不为 0
+    # 因此要加上 || true
+    count=$(grep -c . <<<"$found_files" || true)
+
     if [ "$count" -eq 1 ]; then
-        echo "$cfgs"
+        echo "$found_files"
     else
-        error_and_exit "Find $count $filename."
+        error_and_exit "Find $count config files for bootloader $local_bootloader_type"
     fi
 }
 
@@ -3475,9 +3977,10 @@ build_extra_cmdline() {
     # 会将 extra.xxx=yyy 写入新系统的 /etc/modprobe.d/local.conf
     # https://answers.launchpad.net/ubuntu/+question/249456
     # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/lib/debian-installer-startup.d/S02module-params?ref_type=heads
-    for key in confhome hold force_boot_mode force_cn force_old_windows_setup cloud_image main_disk \
+    for key in confhome hold force_boot_mode force_cn cloud_image no_cloud_kernel main_disk \
+        force_old_windows_setup no_auto_drivers no_lockout_threshold \
         elts deb_mirror \
-        username ssh_port rdp_port web_port allow_ping; do
+        username ssh_port rdp_port web_port web_path allow_ping hostname dns; do
         value=${!key}
         if [ -n "$value" ]; then
             is_need_quote "$value" &&
@@ -3485,6 +3988,11 @@ build_extra_cmdline() {
                 extra_cmdline+=" extra_$key=$value"
         fi
     done
+
+    # 仅用户指定 --mirror 时才传递，默认行为不变
+    if [ -n "$mirror_custom" ]; then
+        extra_cmdline+=" extra_cn_mirror=$cn_mirror"
+    fi
 
     # 指定最终安装系统的 mirrorlist，链接有&，在grub中是特殊字符，所以要加引号
     if [ -n "$finalos_mirrorlist" ]; then
@@ -3521,8 +4029,17 @@ get_entry_name() {
 # shellcheck disable=SC2154
 build_nextos_cmdline() {
     if [ $nextos_distro = alpine ]; then
-        nextos_cmdline="alpine_repo=$nextos_repo modloop=$nextos_modloop"
+        nextos_cmdline="alpine_repo=$nextos_repo"
+        nextos_cmdline+=" modloop=$nextos_modloop"
+        # nextos_cmdline+=" kexec_load_disabled=0"
+    elif [ $nextos_distro = talos ]; then
+        # https://docs.siderolabs.com/talos/v1.14/platform-specific-installations/bare-metal-platforms/pxe
+        nextos_cmdline=$(build_ip_cmdline)
+        nextos_cmdline+=" talos.platform=metal"
+        nextos_cmdline+=" slab_nomerge"
+        nextos_cmdline+=" pti=on"
     elif is_distro_like_debian $nextos_distro; then
+        # 我们直接强制 di 优先显示到 串口，因此不需要设置分辨率
         # 设置分辨率为800*600，防止分辨率过高 ssh screen attach 后无法全部显示
         # iso 默认有 vga=788
         # 如果要设置位数: video=800x600-16
@@ -3532,6 +4049,10 @@ build_nextos_cmdline() {
         nextos_cmdline+=" mirror/http/hostname=${nextos_udeb_mirror%/*}"
         nextos_cmdline+=" mirror/http/directory=/${nextos_udeb_mirror##*/}"
         nextos_cmdline+=" base-installer/kernel/image=$nextos_kernel"
+        # security 源也使用国内镜像
+        if [ "$nextos_distro" = debian ] && is_in_china; then
+            nextos_cmdline+=" apt-setup/security_host=$cn_mirror"
+        fi
         # elts 的 debian 不能用 security 源，否则安装过程会提示无法访问
         if [ "$nextos_distro" = debian ] && is_debian_elts; then
             nextos_cmdline+=" apt-setup/services-select="
@@ -3548,12 +4069,10 @@ build_nextos_cmdline() {
 
     if is_distro_like_debian $nextos_distro; then
         if [ "$basearch" = "x86_64" ]; then
-            # debian installer 好像第一个 tty 是主 tty
-            # 设置ttyS0,tty0,安装界面还是显示在ttyS0
             :
         else
             # debian arm 在没有ttyAMA0的机器上（aws t4g），最少要设置一个tty才能启动
-            # 只设置tty0也行，但安装过程ttyS0没有显示
+            # 只设置tty0也行
             nextos_cmdline+=" $(echo_tmp_ttys)"
         fi
     else
@@ -3577,7 +4096,9 @@ build_cmdline() {
     fi
 
     # extra
-    build_extra_cmdline
+    if ! [ "$distro" = talos ]; then
+        build_extra_cmdline
+    fi
 
     cmdline="$nextos_cmdline $finalos_cmdline $extra_cmdline"
 }
@@ -3597,6 +4118,57 @@ mkdir_clear() {
     mkdir -p "$dir"
 }
 
+mod_inittab_for_screen() {
+    # 如果串口不可写
+    # true >/dev/ttyS0 正常
+    # echo >/dev/ttyS0 报 IO 错误
+
+    # /etc/inittab
+    # 主 tty 条目由 /usr/sbin/reopen-console 写入
+    # ttyAMA0::respawn:/sbin/debian-installer
+
+    # 我们补充其它 tty 条目，让他们显示 screen 会话
+    # tty1::respawn:screen -x root/ -p 1
+
+    # 这里用 tty1
+    # 因为直接用 netinst.iso 启动，/etc/inittab 自动创建的是 tty1 而不是 tty0
+    for tty in tty1 ttyS0 ttyAMA0; do
+        # 防止同时存在 tty0 tty1
+        if { [ "$tty" = tty0 ] || [ "$tty" = tty1 ]; } && grep -q "^tty[01]:" /etc/inittab; then
+            continue
+        fi
+        # debian 9-11 没有 stty
+        if ! grep -q "^$tty:" /etc/inittab &&
+            [ -c "/dev/$tty" ] &&
+            { stty -g -F "/dev/$tty" >/dev/null || echo >"/dev/$tty"; } 2>/dev/null; then
+            echo "$tty::respawn:screen -x root/ -p 1" >>/etc/inittab
+        fi
+    done
+}
+
+# 通过优先使用串口，强制 di 使用小分辨率
+# 防止 tty0 分辨率过大，内容同步到 ttyS0/ttyAMA0 后显示异常/乱码
+force_serial_if_exists() {
+    # 低版本环境没有 awk，改用 cut
+
+    # 优先使用有 C 标识的 tty
+    c_tty=$(cat /proc/consoles | grep -F '(EC' | cut -d' ' -f1)
+    if ! { [ "$c_tty" = ttyAMA0 ] || [ "$c_tty" = ttyS0 ]; }; then
+        # 如果不是串口，则忽略
+        c_tty=
+    fi
+
+    for tty in $c_tty ttyAMA0 ttyS0; do
+        # shellcheck disable=SC2034
+        if [ -c "/dev/$tty" ] &&
+            { stty -g -F "/dev/$tty" >/dev/null || echo >"/dev/$tty"; } 2>/dev/null; then
+            consoles=$tty
+            preferred=$tty
+            break
+        fi
+    done
+}
+
 mod_initrd_debian_kali() {
     # hack 1
     # 允许设置 ipv4 onlink 网关
@@ -3609,6 +4181,28 @@ mod_initrd_debian_kali() {
         echo 'if false && : \' | insert_into_file lib/debian-installer.d/S70menu before 'if [ -x "$bterm" ]' -F
         echo 'if true  || : \' | insert_into_file lib/debian-installer.d/S70menu before 'if [ -x "$screen_bin" -a' -F
     }
+    # debian 9 不在 reopen-console 处理 inittab
+    # 暂时不管
+    # shellcheck disable=SC2016
+    if ! { [ "$distro" = debian ] && [ "$releasever" -le 9 ]; }; then
+        get_function_content mod_inittab_for_screen | insert_into_file sbin/reopen-console before 'kill -HUP 1' -F
+
+        # 如果主 tty 是 tty0，S40term-linux 会开启 utf-8，通过 screen 显示在甲骨文云控制台时会出现乱码
+        # 如果主 tty 是 ttyS0 ，S40term-linux 不会开启 utf-8
+        # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/usr/lib/debian-installer.d/S40term-linux?ref_type=heads
+
+        # 可用以下方法强制 di 显示在 ttyS0，但 /proc/consoles 还是 tty0，S40term-linux 还是会打开 utf-8
+        # 因此还要设置 S40term-linux 或者通过 cmdline 强制 console=ttyS0
+        get_function_content force_serial_if_exists | insert_into_file sbin/reopen-console before 'if [ $PRESEEDING = 1 ]; then' -F
+
+        # 在甲骨文 arm 上设置 console=tty0 console=ttyAMA0 console=ttyS0
+        # 预期 ttyS0 不存在，会把倒数第二个 tty设为主 tty，但实际上主 tty 是 tty0
+        # cat /proc/consoles 可查看哪个是主 tty，有 C 标识的就是主 tty
+
+        # 因此在这里强制 S40term-linux 不使用 utf-8
+        # shellcheck disable=SC1003
+        echo 'if false && : \' | insert_into_file lib/debian-installer.d/S40term-linux before 'if [ -d /usr/lib/locale/C.UTF-8 ]; then' -F
+    fi
 
     # hack 3
     # 修改 /var/lib/dpkg/info/netcfg.postinst 运行我们的脚本
@@ -3632,6 +4226,7 @@ mod_initrd_debian_kali() {
     postinst=var/lib/dpkg/info/netcfg.postinst
     get_function_content netcfg >$postinst
     get_ip_conf_cmd | insert_into_file $postinst after ": get_ip_conf_cmd"
+
     # cat $postinst
 
     # hack 4
@@ -3720,7 +4315,7 @@ EOF
 
     # pata-modules      默认安装（改成可选），里面的驱动都是 pata_ 开头，但只有 pata_legacy.ko(+) 在云内核中
     # sata-modules      默认安装（改成可选），里面的驱动大部分是 sata_ 开头的，其他重要的还有 ahci.ko libahci.ko ata_piix.ko(+)
-    #                   云内核没有 sata 模块，也没有内嵌，有一个 CONFIG_SATA_HOST=y，libata-$(CONFIG_SATA_HOST)	+= libata-sata.o
+    #                   云内核没有 sata 模块，也没有内嵌，有一个 CONFIG_SATA_HOST=y，libata-$(CONFIG_SATA_HOST) += libata-sata.o
     # scsi-modules      默认安装（改成可选），包含 nvme.ko(+) 和各种虚拟化驱动(+)
 
     download_and_extract_deb() {
@@ -3816,14 +4411,35 @@ EOF
     # 还原 kali netinst.iso 的 simple-cdd 机制
     # 主要用于调用 kali.postinst 设置 zsh 为默认 shell
     # 但 mini.iso 又没有这种机制
-    # https://gitlab.com/kalilinux/build-scripts/kali-live/-/raw/main/kali-config/common/includes.installer/kali-finish-install?ref_type=heads
+    # https://gitlab.com/kalilinux/build-scripts/kali-installer/-/raw/main/simple-cdd/profiles/kali.postinst?ref_type=heads
     # https://salsa.debian.org/debian/simple-cdd/-/blob/master/debian/14simple-cdd?ref_type=heads
     # https://http.kali.org/pool/main/s/simple-cdd/simple-cdd-profiles_0.6.9_all.udeb
     if [ "$distro" = kali ]; then
         # 但我们没有使用 iso，因此没有 kali.postinst，需要另外下载
         mkdir -p cdrom/simple-cdd
-        curl -Lo cdrom/simple-cdd/kali.postinst https://gitlab.com/kalilinux/build-scripts/kali-live/-/raw/main/kali-config/common/includes.installer/kali-finish-install?ref_type=heads
+        curl -Lo cdrom/simple-cdd/kali.postinst https://gitlab.com/kalilinux/build-scripts/kali-installer/-/raw/main/simple-cdd/profiles/kali.postinst?ref_type=heads
         chmod a+x cdrom/simple-cdd/kali.postinst
+
+        # kali simple-cdd 阶段将 apt 源改成 deb822 格式
+        # 但是写死了 http://http.kali.org/kali/ 和 kali-rolling
+        # 因此在这里改回去
+        # https://gitlab.com/kalilinux/build-scripts/kali-installer/-/raw/main/simple-cdd/profiles/kali.postinst?ref_type=heads
+        sed -E -i \
+            -e "s|^URIs: http://http.kali.org/kali/$|URIs: http://$nextos_deb_mirror/|" \
+            -e "s|^Suites: kali-rolling$|Suites: $nextos_codename|" \
+            cdrom/simple-cdd/kali.postinst
+    fi
+
+    # 安装 kali-last-snapshot 时
+    # 要将以下几处的 kali-rolling 替换为 kali-last-snapshot
+    # 注意系统安装后 /etc/apt/sources.list.d/kali.sources 依然是 kali-rolling
+    # kali-linux-202x.x-installer-netinst-amd64.iso 安装后也是 kali-rolling
+    # 而微软商店的 kali 的 kali.sources 是 kali-last-snapshot
+    if [ "$distro" = kali ] && [ "$releasever" = last-snapshot ]; then
+        sed -i "s/kali-rolling/kali-last-snapshot/" \
+            preseed.cfg \
+            etc/default-release \
+            etc/udebs-source
     fi
 
     if [ "$distro" = debian ] && is_debian_elts; then
@@ -3912,9 +4528,9 @@ EOF
     fi
 
     # amd64)
-    # 	level1=737 # MT=754108, qemu: -m 780
-    # 	level2=424 # MT=433340, qemu: -m 460
-    # 	min=316    # MT=322748, qemu: -m 350
+    #   level1=737 # MT=754108, qemu: -m 780
+    #   level2=424 # MT=433340, qemu: -m 460
+    #   min=316    # MT=322748, qemu: -m 350
 
     # 将 use_level 2 9 修改为 use_level 1
     # x86 use_level 2 会出现 No root file system is defined.
@@ -4032,9 +4648,18 @@ exit_if_cant_use_cloud_kernel() {
 can_use_cloud_kernel() {
     # initrd 下也要使用，不要用 <<<
 
-    # 有些虚拟机用了 ahci，但云内核没有 ahci 驱动
-    cloud_eth_modules='ena|gve|mana|virtio_net|xen_netfront|hv_netvsc|vmxnet3|mlx4_en|mlx4_core|mlx5_core|ixgbevf'
-    cloud_blk_modules='ata_generic|ata_piix|pata_legacy|nvme|virtio_blk|virtio_scsi|xen_blkfront|xen_scsifront|hv_storvsc|vmw_pvscsi'
+    if [ "$distro" = opensuse ]; then
+        # kernel-default-base 缺少 ena gve mlx mana 驱动
+        cloud_eth_modules='virtio_net|xen_netfront|hv_netvsc|vmxnet3|e100|e1000|e1000e|8139cp|8139too'
+        cloud_blk_modules='ata_generic|ata_piix|ahci|nvme|virtio_blk|virtio_scsi|xen_blkfront|xen_scsifront|hv_storvsc|vmw_pvscsi'
+    else
+        # debian kali
+        cloud_eth_modules='ena|gve|mana|virtio_net|xen_netfront|hv_netvsc|vmxnet3|mlx4_en|mlx4_core|mlx5_core|ixgbevf'
+        cloud_blk_modules='ata_generic|ata_piix|pata_legacy|nvme|virtio_blk|virtio_scsi|xen_blkfront|xen_scsifront|hv_storvsc|vmw_pvscsi'
+        if { [ "$distro" = debian ] && [ "$releasever" -ge 13 ]; } || [ "$distro" = kali ]; then
+            cloud_blk_modules="$cloud_blk_modules|ahci"
+        fi
+    fi
 
     # disk
     drivers="$(get_disk_drivers $1)"
@@ -4066,8 +4691,66 @@ create_can_use_cloud_kernel_sh() {
         $(get_function get_disk_drivers)
         $(get_function can_use_cloud_kernel)
 
+        distro="$distro"
+        releasever="$releasever"
         can_use_cloud_kernel "\$@"
 EOF
+}
+
+# shellcheck disable=SC2155
+build_ip_cmdline() {
+    collect_netconf >&2
+
+    if is_in_china; then
+        local ipv4_dns1='223.5.5.5'
+        local ipv4_dns2='119.29.29.29'
+        local ipv6_dns1='2400:3200::1'
+        local ipv6_dns2='2402:4e00::'
+    else
+        local ipv4_dns1='1.1.1.1'
+        local ipv4_dns2='8.8.8.8'
+        local ipv6_dns1='2606:4700:4700::1111'
+        local ipv6_dns2='2001:4860:4860::8888'
+    fi
+
+    # 用户指定 DNS
+    # 只覆盖用户提供的地址族，避免 IPv4-only 时把 IPv6 默认值清空
+    if [ -n "$dns" ]; then
+        local dns_v4 dns_v6
+        dns_v4=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s" ;; esac; done)
+        dns_v6=$(for s in $dns; do case "$s" in *:*) echo "$s" ;; esac; done)
+        if [ -n "$dns_v4" ]; then
+            ipv4_dns1=$(echo "$dns_v4" | sed -n 1p)
+            ipv4_dns2=$(echo "$dns_v4" | sed -n 2p)
+        fi
+        if [ -n "$dns_v6" ]; then
+            ipv6_dns1=$(echo "$dns_v6" | sed -n 1p)
+            ipv6_dns2=$(echo "$dns_v6" | sed -n 2p)
+        fi
+    fi
+
+    # https://docs.siderolabs.com/talos/v1.14/reference/kernel#ip
+    # https://www.kernel.org/doc/Documentation/filesystems/nfs/nfsroot.txt
+    # 不从 /etc/resolv.conf 获取 DNS，因为它们可能指向 127.0.0.53，例如 networkd
+
+    # ip=<client-ip>:<server-ip>:<gw-ip>:<netmask>:<hostname>:<device>:<autoconf>:<dns0-ip>:<dns1-ip>:<ntp0-ip>
+    local ip_cmdline=
+    if is_found_ipv4_netconf; then
+        local client_ip=$(echo "$ipv4_addr" | cut -d/ -f1)
+        local netmask=$(echo "$ipv4_addr" | cut -d/ -f2)
+        local device=enx$(echo $ipv4_mac | tr -d ':')
+        ip_cmdline+="ip=$client_ip::$ipv4_gateway:$netmask::$device::$ipv4_dns1:$ipv4_dns2:"
+    fi
+    if is_found_ipv6_netconf; then
+        if [ -n "$ip_cmdline" ]; then
+            ip_cmdline+=" "
+        fi
+        local client_ip=$(echo "$ipv6_addr" | cut -d/ -f1)
+        local netmask=$(echo "$ipv6_addr" | cut -d/ -f2)
+        local device=enx$(echo $ipv6_mac | tr -d ':')
+        ip_cmdline+="ip=[$client_ip]::[$ipv6_gateway]:$netmask::$device::[$ipv6_dns1]:[$ipv6_dns2]:"
+    fi
+    echo "$ip_cmdline"
 }
 
 get_ip_conf_cmd() {
@@ -4076,22 +4759,29 @@ get_ip_conf_cmd() {
 
     sh=/initrd-network.sh
     if is_found_ipv4_netconf && is_found_ipv6_netconf && [ "$ipv4_mac" = "$ipv6_mac" ]; then
-        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$dns'"
     else
         if is_found_ipv4_netconf; then
-            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' ''"
+            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' '' '$dns'"
         fi
         if is_found_ipv6_netconf; then
-            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$dns'"
         fi
     fi
 }
 
+is_need_web_viewer() {
+    ! { [ "$distro" = netboot.xyz ] || is_alpine_live; }
+}
+
 mod_initrd_alpine() {
     # hack 1 v3.19 和之前的 virt 内核需添加 ipv6 模块
+    # 3.25 modules.builtin 没有 ipv6 字样，modules.builtin.modinfo 有
     if virt_dir=$(ls -d $initrd_dir/lib/modules/*-virt 2>/dev/null); then
         ipv6_dir=$virt_dir/kernel/net/ipv6
-        if ! [ -f $ipv6_dir/ipv6.ko ] && ! grep -q ipv6 $initrd_dir/lib/modules/*/modules.builtin; then
+        if ! [ -f $ipv6_dir/ipv6.ko ] &&
+            ! grep -aq ipv6 $initrd_dir/lib/modules/*/modules.builtin &&
+            ! grep -aq ipv6 $initrd_dir/lib/modules/*/modules.builtin.modinfo; then
             mkdir -p $ipv6_dir
             modloop_file=$tmp/modloop_file
             modloop_dir=$tmp/modloop_dir
@@ -4176,13 +4866,28 @@ EOF
 EOF
 
     # 判断云镜像 debain 能否用云内核
-    if is_distro_like_debian; then
+    if is_distro_like_debian || [ "$distro" = opensuse ]; then
         create_can_use_cloud_kernel_sh can_use_cloud_kernel.sh
         insert_into_file init before '^exec (/bin/busybox )?switch_root' <<EOF
         cp /can_use_cloud_kernel.sh \$sysroot/
         chmod a+x \$sysroot/can_use_cloud_kernel.sh
 EOF
     fi
+
+    # 临时修复 liveos getty 运行在 tty0
+    # shellcheck disable=SC2016
+    if [ "$nextos_releasever" = 3.24 ] &&
+        txt_to_grep='done < "$ROOT"/sys/class/tty/"$1"/active' &&
+        grep -qF "$txt_to_grep" init; then
+        insert_into_file init replace "$txt_to_grep" -F <<EOF
+done < <(cat "\$ROOT"/sys/class/tty/"\$1"/active | xargs -n 1)
+EOF
+    fi
+
+    # 无法进入 alpine 时显示网络配置
+    insert_into_file init after 'Launching initramfs emergency recovery shell' -F <<EOF
+(cd /dev/netconf && grep -r . . >&2 || true)
+EOF
 }
 
 mod_initrd() {
@@ -4219,6 +4924,9 @@ This script is outdated, please download reinstall.sh again.
 
     curl -Lo $initrd_dir/initrd-network.sh $confhome/initrd-network.sh
     chmod a+x $initrd_dir/trans.sh $initrd_dir/initrd-network.sh
+
+    # 用户指定主机名/DNS 由 trans.sh / initrd-network.sh / debian.cfg 原生处理，
+    # 这里只通过 extra_* 内核参数传值，不再注入修改上游脚本
 
     # 保存配置
     mkdir -p $initrd_dir/configs
@@ -4321,14 +5029,15 @@ remove_useless_initrd_files() {
         done
     )
     (
+        # 甲骨文 arm64 是 usb 键盘
+        # cat /proc/bus/input/devices
+
         cd lib/modules/*/kernel
         for item in \
             net/mac80211 \
             net/wireless \
             net/bluetooth \
-            drivers/hid \
             drivers/mtd \
-            drivers/usb \
             drivers/ssb \
             drivers/mfd \
             drivers/bcma \
@@ -4340,7 +5049,6 @@ remove_useless_initrd_files() {
             drivers/net/bonding \
             drivers/net/wireless \
             drivers/input/rmi4 \
-            drivers/input/keyboard \
             drivers/input/touchscreen \
             drivers/bus/mhi \
             drivers/char/pcmcia \
@@ -4467,26 +5175,27 @@ init_bootloader_facts() {
     if is_in_windows; then
         # windows
         if is_efi; then
-            _grub_cfg=/cygdrive/$c/grub.cfg
+            target_cfg=/cygdrive/$c/grub.cfg
         else
-            _grub_cfg=/cygdrive/$c/grub/grub.cfg
+            target_cfg=/cygdrive/$c/grub/grub.cfg
         fi
-        target_cfg=$_grub_cfg
     else
         # linux
         if is_efi; then
             efi_dir=$(get_maybe_efi_dirs_in_linux | head -1)
-            _grub_cfg=$efi_dir/EFI/reinstall/grub.cfg
-            target_cfg=$_grub_cfg
+            target_cfg=$efi_dir/EFI/reinstall/grub.cfg
         else
-            if is_mbr_using_grub; then
+            local_bootloader_type=$(get_local_bootloader_type)
+            info "local bootloader: $local_bootloader_type"
+            case "$local_bootloader_type" in
+            grub)
                 if is_have_cmd update-grub; then
                     # alpine debian ubuntu
                     _grub_cfg=$(grep -o '[^ ]*grub.cfg' "$(get_cmd_path update-grub)" | head -1)
                 else
                     # 找出主配置文件（含有menuentry|blscfg）
                     # 有没有可能在 efi 目录?
-                    _grub_cfg=$(find_grub_extlinux_cfg '/boot/grub*' grub.cfg 'menuentry|blscfg')
+                    _grub_cfg=$(find_local_bootloader_cfg)
                 fi
                 target_cfg=$(dirname $_grub_cfg)/custom.cfg
 
@@ -4497,25 +5206,32 @@ init_bootloader_facts() {
                 else
                     error_and_exit "grub not found"
                 fi
-            else
-                # extlinux
-                _extlinux_cfg=$(find_grub_extlinux_cfg /boot extlinux.conf LINUX)
-                target_cfg=$_extlinux_cfg
-            fi
+                ;;
+            limine)
+                target_cfg=$(find_local_bootloader_cfg)
+                ;;
+            extlinux)
+                target_cfg=$(find_local_bootloader_cfg)
+                ;;
+            esac
         fi
     fi
 }
 
 # 重新生成 grub.cfg
 # 因为有些机子例如hython debian的grub.cfg少了40_custom 41_custom 部分
-recreate_grub_or_extlinux_cfg() {
+recreate_grub_or_extlinux_cfg_if_support() {
     # 没用到原机的 grub 和 extlinux
     # 因此不需要重新生成 grub.cfg 或 extlinux.conf
     if is_efi || is_in_windows; then
         return
     fi
 
-    if is_mbr_using_grub; then
+    # 我们已经通过标记删除了 reinstall 条目
+    # 因此这里重新生成引导条目只是加分项
+
+    case "$local_bootloader_type" in
+    grub)
         info "recreate grub.cfg"
 
         # nixos 手动执行 grub-mkconfig -o /boot/grub/grub.cfg 会丢失系统启动条目
@@ -4530,14 +5246,36 @@ recreate_grub_or_extlinux_cfg() {
         elif is_have_cmd update-grub; then
             update-grub
         else
-            $grub-mkconfig -o $target_cfg
+            # target_cfg 是 custom.cfg
+            local target_cfg
+            target_cfg=$(dirname "$target_cfg")/grub.cfg
+            "$grub-mkconfig" -o "$target_cfg"
         fi
-    elif is_have_cmd update-extlinux; then
+        ;;
+    extlinux)
         # alpine 才有 update-extlinux
-        info "recreate extlinux.conf"
-        update-extlinux
-    else
-        error_and_exit "unsupported bootloader."
+        if is_have_cmd update-extlinux; then
+            info "recreate extlinux.conf"
+            update-extlinux
+        fi
+        ;;
+    limine)
+        # alpine limine 好像没有工具自动生成引导项
+        ;;
+    esac
+}
+
+remove_exist_reinstall_entry_by_mark() {
+    local target_cfg=$1
+
+    # 删除 reinstall 条目
+    if [ -f "$target_cfg" ]; then
+        sed -i "/^$BOOT_ENTEY_START_MARK/,/^$BOOT_ENTEY_END_MARK/d" "$target_cfg"
+
+        # limine 如果设置了 default_entry 且条目不存在
+        # 则不会自动回退到可用的条目
+        # 因此要删除自己的 default_entry
+        sed -i "/^default_entry: reinstall/d" "$target_cfg"
     fi
 }
 
@@ -4547,12 +5285,15 @@ remove_exist_reinstall() {
 
     rm -f /reinstall-vmlinuz /reinstall-initrd
     rm -f /boot/reinstall-vmlinuz /boot/reinstall-initrd
+    rm -f /boot/limine/reinstall-vmlinuz /boot/limine/reinstall-initrd
+    rm -f /limine/reinstall-vmlinuz /limine/reinstall-initrd
     if is_in_windows; then
         rm -f /cygdrive/$c/reinstall-vmlinuz /cygdrive/$c/reinstall-initrd
     fi
 
-    # 使用外部 grub 时，删除外部 grub.cfg
-    if ! is_use_local_grub_extlinux; then
+    # efi 和 windows 环境下，使用外部 grub
+    # 可以完全删除 grub.cfg
+    if ! is_in_liveos && { is_efi || is_in_windows; }; then
         rm -f "$target_cfg"
     fi
 
@@ -4572,7 +5313,15 @@ remove_exist_reinstall() {
             fi
         fi
     else
-        if is_efi; then
+        if [ "$(cat /sys/kernel/kexec_loaded 2>/dev/null)" = 1 ]; then
+            info "unload kexec"
+            install_pkg kexec
+            kexec -u
+        fi
+
+        if is_in_liveos; then
+            :
+        elif is_efi; then
             # efi
 
             # 题外话
@@ -4589,9 +5338,9 @@ remove_exist_reinstall() {
         else
             # bios
 
-            # 删除 reinstall 条目
+            # 通过标记删除 reinstall 条目
             if [ -f "$target_cfg" ]; then
-                sed -i "/^$BOOT_ENTEY_START_MARK/,/^$BOOT_ENTEY_END_MARK/d" "$target_cfg"
+                remove_exist_reinstall_entry_by_mark "$target_cfg"
             fi
 
             # 清除 next entry
@@ -4601,8 +5350,8 @@ remove_exist_reinstall() {
                 extlinux --clear-once "$(dirname "$target_cfg")"
             fi
 
-            # 重新创建 grub.cfg / extlinux.conf
-            recreate_grub_or_extlinux_cfg
+            # 重新创建 grub.cfg / extlinux.conf，如果系统支持
+            recreate_grub_or_extlinux_cfg_if_support
         fi
     fi
 }
@@ -4628,12 +5377,140 @@ reset_and_exit() {
     fi
 }
 
+get_long_opts_generic() {
+    cat <<EOF
+help
+debug
+kexec
+force-cn
+commit:
+EOF
+}
+
+get_long_opts_linux() {
+    local distro=$1
+
+    cat <<EOF
+user:|username:
+passwd:|password:
+ssh-key:|public-key:
+hostname:
+dns:
+mirror:
+ssh-port:
+web-port:|http-port:
+frpc-conf:|frpc-config:
+hold:
+target-disk:
+EOF
+
+    cat <<EOF |
+installer          debian ubuntu centos almalinux rocky fedora kali arch gentoo aosc nixos fnos fygoos alpine
+ci                 debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse arch gentoo
+img:               debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse arch gentoo aosc
+iso:               ubuntu fnos fygoos
+no-cloud-kernel    debian ubuntu kali alpine opensuse
+minimal            ubuntu
+EOF
+        if [ -n "$distro" ]; then
+            grep -w "$distro"
+        else
+            cat
+        fi | awk '{print $1}'
+}
+
+get_long_opts_windows() {
+    cat <<EOF
+image-name:
+lang:
+bit:
+iso:
+user:|username:
+passwd:|password:
+rdp-port:
+ssh-port:
+web-port:|http-port:
+allow-ping
+no-lockout|no-lockout-threshold
+add-driver:
+no-auto-drivers
+frpc-conf:|frpc-config:
+hold:
+boot-wim:
+target-disk:
+force-boot-mode:
+force-old-windows-setup:
+EOF
+}
+
+get_long_opts_dd() {
+    cat <<EOF
+img:
+user:|username:
+passwd:|password:
+ssh-key:|public-key:
+ssh-port:
+rdp-port:
+web-port:|http-port:
+allow-ping
+no-lockout|no-lockout-threshold
+frpc-conf:|frpc-config:
+cloud-data:
+hold:
+target-disk:
+EOF
+}
+
+get_long_opts() {
+    local distro=$1
+
+    local opt opts opts_str
+
+    opts=$({
+        # 通用选项
+        get_long_opts_generic
+
+        # 发行版特定选项
+        case "$distro" in
+        windows)
+            get_long_opts_windows
+            ;;
+        dd)
+            get_long_opts_dd
+            ;;
+        netboot.xyz | talos | reset)
+            ;;
+        '')
+            # 如果未指定发行版，则获取所有
+            get_long_opts_linux
+            get_long_opts_windows
+            get_long_opts_dd
+            ;;
+        *)
+            # 特定 Linux
+            get_long_opts_linux "$distro"
+            ;;
+        esac
+    } | tr '|' '\n' | del_empty_lines | sort -u)
+
+    for opt in $opts; do
+        if [ -z "$opts_str" ]; then
+            opts_str="$opt"
+        else
+            opts_str+=",$opt"
+        fi
+    done
+
+    echo "$opts_str"
+}
+
 # 脚本入口
 
 # windows 环境下的额外初始化
 if is_in_windows; then
     # win系统盘
-    c=$(echo $SYSTEMDRIVE | cut -c1)
+    C=$(cut -d: -f1 <<<"$SYSTEMDRIVE")
+    c=$(cut -d: -f1 <<<"$SYSTEMDRIVE" | to_lower)
 
     # 64位系统 + 32位cmd/cygwin，需要添加 PATH，否则找不到64位系统程序，例如bcdedit
     sysnative=$(cygpath -u $WINDIR\\Sysnative)
@@ -4669,11 +5546,6 @@ else
     fi
 fi
 
-# 不支持 Live OS 下运行
-if mount | grep -q 'tmpfs on / type tmpfs'; then
-    error_and_exit "Can't run this script in Live OS."
-fi
-
 # 不支持容器虚拟化
 if is_in_container; then
     error_and_exit "Not Supported OS in Container.\nPlease use https://github.com/LloydAsp/OsMutation"
@@ -4685,43 +5557,39 @@ if is_secure_boot_enabled; then
 fi
 
 # 整理参数
-long_opts=
-for o in ci installer debug minimal allow-ping force-cn help \
-    add-driver: \
-    hold: sleep: \
-    iso: \
-    image-name: \
-    boot-wim: \
-    img: \
-    cloud-data: \
-    lang: \
-    user: username: \
-    passwd: password: \
-    ssh-port: \
-    ssh-key: public-key: \
-    rdp-port: \
-    web-port: http-port: \
-    allow-ping: \
-    commit: \
-    frpc-conf: frpc-config: \
-    target-disk: \
-    force-boot-mode: \
-    force-old-windows-setup:; do
-    [ -n "$long_opts" ] && long_opts+=,
-    long_opts+=$o
-done
 
-# 使用 getopt 解析参数
-if ! ORIGINAL_OPTS=$(getopt -n $0 -o "h,x" --long "$long_opts" -- "$@"); then
+# 第一遍扫描
+# 验证要安装的系统和版本
+# 并处理通用参数
+if ! OPTS1_STR=$(getopt -n $0 -o "h,x" --long "$(get_long_opts)" -- "$@"); then
     exit 1
 fi
 
-# 第一遍扫描，验证要安装的系统和版本
-eval set -- "$ORIGINAL_OPTS"
+eval set -- "$OPTS1_STR"
+OPTS2_ARR=()
 while true; do
     case "$1" in
+    -h | --help)
+        usage_and_exit
+        ;;
     -x | --debug)
         set -x
+        shift
+        ;;
+    --force-cn)
+        # 仅为了方便测试
+        force_cn=1
+        shift
+        ;;
+    --commit)
+        commit=$2
+        shift 2
+        ;;
+    --kexec)
+        if is_in_windows; then
+            error_and_exit "Not supported $1 in Windows."
+        fi
+        use_kexec=1
         shift
         ;;
     --)
@@ -4730,10 +5598,22 @@ while true; do
         break
         ;;
     *)
+        OPTS2_ARR+=("$1")
         shift
         ;;
     esac
 done
+
+# 第二遍扫描
+# 限定为 distro 参数
+if ! OPTS2_STR=$(
+    # reinstall.sh: unrecognized option: --ssh-key     # busybox getopt
+    # reinstall.sh: unrecognized option '--ssh-key'    # gnu getopt
+    getopt -n $0 -o "h,x" --long "$(get_long_opts "$distro")" -- "${OPTS2_ARR[@]}" \
+        2> >(sed "s/unrecognized option/invalid option for $distro/" >&2)
+); then
+    exit 1
+fi
 
 # 初始化重要变量
 # wmic 随时会用到
@@ -4743,7 +5623,10 @@ done
 mkdir_clear "$tmp"
 init_basearch
 init_confhome
-init_bootloader_facts
+
+if ! is_use_kexec; then
+    init_bootloader_facts
+fi
 
 if [ "$distro" = reset ]; then
     reset_and_exit
@@ -4752,22 +5635,10 @@ fi
 # 安装必备组件
 install_pkg curl grep
 
-# 第二遍扫描，处理参数
-eval set -- "$ORIGINAL_OPTS"
+eval set -- "$OPTS2_STR"
 # shellcheck disable=SC2034
 while true; do
     case "$1" in
-    -x | --debug)
-        # 第一遍扫描已处理
-        shift
-        ;;
-    -h | --help)
-        usage_and_exit
-        ;;
-    --commit)
-        commit=$2
-        shift 2
-        ;;
     --ci)
         cloud_image=1
         unset installer
@@ -4782,16 +5653,23 @@ while true; do
         minimal=1
         shift
         ;;
+    --no-cloud-kernel)
+        no_cloud_kernel=1
+        shift
+        ;;
+    --no-auto-drivers)
+        no_auto_drivers=1
+        shift
+        ;;
+    --no-lockout | --no-lockout-threshold)
+        no_lockout_threshold=1
+        shift
+        ;;
     --allow-ping)
         allow_ping=1
         shift
         ;;
-    --force-cn)
-        # 仅为了方便测试
-        force_cn=1
-        shift
-        ;;
-    --hold | --sleep)
+    --hold)
         if ! { [ "$2" = 0 ] || [ "$2" = 1 ] || [ "$2" = 2 ]; }; then
             error_and_exit "Invalid $1 value: $2"
         fi
@@ -4859,19 +5737,29 @@ EOF
             exit 1
         }
 
-        # https://manpages.debian.org/testing/openssh-server/authorized_keys.5.en.html#AUTHORIZED_KEYS_FILE_FORMAT
+        # ssh -Q key
+        # https://github.com/alpinelinux/alpine-conf/blob/master/setup-user.in#L31
+        # https://man.openbsd.org/sshd#AUTHORIZED_KEYS_FILE_FORMAT
+        # 根据官方文档，第一列 options 字段可选
+        # Public keys consist of the following space-separated fields: options, keytype, base64-encoded key, comment.
+        # The options field is optional.
         is_valid_ssh_key() {
-            grep -qE '^(ecdsa-sha2-nistp(256|384|521)|ssh-(ed25519|rsa)) ' <<<"$1"
+            grep -qE '^([^[:space:]]+[[:space:]]+)?(ecdsa|rsa|ssh|sk-ecdsa|sk-ssh)-' <<<"$1"
         }
 
         [ -n "$2" ] || ssh_key_error_and_exit "Need value for $1"
 
         case "$(to_lower <<<"$2")" in
-        github:* | gitlab:* | http://* | https://*)
+        gh:* | github:* | gl:* | gitlab:* | http://* | https://*)
             if [[ "$(to_lower <<<"$2")" = http* ]]; then
                 key_url=$2
             else
                 IFS=: read -r site user <<<"$2"
+                case "$(to_lower <<<"$site")" in
+                gh | github) site=github ;;
+                gl | gitlab) site=gitlab ;;
+                *) ;;
+                esac
                 [ -n "$user" ] || ssh_key_error_and_exit "Need a username for $site"
                 key_url="https://$site.com/$user.keys"
             fi
@@ -4922,6 +5810,40 @@ EOF
     --web-port | --http-port)
         is_port_valid $2 || error_and_exit "Invalid $1 value: $2"
         web_port=$2
+        shift 2
+        ;;
+    --hostname)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        hostname=$(printf "%s" "$2" | trim)
+        is_hostname_valid "$hostname" || error_and_exit "Invalid $1 value: $2"
+        shift 2
+        ;;
+    --dns)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        dns=$(printf "%s" "$2" | tr ',' ' ' | trim)
+        [ -n "$dns" ] || error_and_exit "Invalid $1 value: $2"
+        for s in $dns; do
+            is_dns_valid "$s" || error_and_exit "Invalid $1 value: $2"
+        done
+        # 探测 DNS 是否真的可用
+        for s in $dns; do
+            is_dns_alive "$s" ||
+                error_and_exit "DNS server not reachable: $s (指定的 DNS 无法连接)"
+        done
+        shift 2
+        ;;
+    --mirror)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        mirror_host=$(printf "%s" "$2" | trim)
+        mirror_host=${mirror_host#http://}
+        mirror_host=${mirror_host#https://}
+        mirror_host=${mirror_host%/}
+        is_mirror_valid "$mirror_host" ||
+            error_and_exit "Invalid $1 value: $2 (只支持镜像主机名，例如 mirrors.sjtug.sjtu.edu.cn)"
+        cn_mirror=$mirror_host
+        mirror_custom=1
+        # 指定镜像时不再按国内外分流，一律使用该镜像
+        force_cn=1
         shift 2
         ;;
     --add-driver)
@@ -5000,6 +5922,13 @@ EOF
         lang=$(echo "$2" | to_lower)
         shift 2
         ;;
+    --bit)
+        if ! { [ "$2" = 32 ] || [ "$2" = 64 ]; }; then
+            error_and_exit "Invalid $1 value: $2"
+        fi
+        bit=$2
+        shift 2
+        ;;
     --)
         shift
         break
@@ -5014,17 +5943,34 @@ done
 # 检查必须的参数
 verify_os_args
 
-# 用户名
-if ! is_netboot_xyz && [ -z "$username" ]; then
-    prompt_username
-fi
-
-# 密码
-if ! is_netboot_xyz && [ -z "$ssh_keys" ] && [ -z "$password" ]; then
-    if is_use_dd; then
-        show_dd_password_tips
+# 用户名密码
+if ! { is_netboot_xyz || [ "$distro" = talos ]; }; then
+    need_prompt_username=false
+    need_prompt_password=false
+    if [ -z "$username" ]; then
+        need_prompt_username=true
     fi
-    prompt_password
+    if [ -z "$password" ] && [ -z "$ssh_keys" ]; then
+        need_prompt_password=true
+    fi
+
+    # 提示
+    if $need_prompt_username || $need_prompt_password; then
+        case "$distro" in
+        dd) show_dd_tips ;;
+        fnos) show_fnos_tips ;;
+        esac
+    fi
+
+    # 用户名
+    if $need_prompt_username; then
+        prompt_username
+    fi
+
+    # 密码
+    if $need_prompt_password; then
+        prompt_password
+    fi
 fi
 
 # 强制忽略/强制添加 --ci 参数
@@ -5048,6 +5994,12 @@ redhat | centos | almalinux | rocky | fedora | ubuntu)
     ;;
 esac
 
+# 中科大镜像对自动化下载随机返回 403，云镜像安装会直接失败，提前拒绝
+# （传统安装走 apt 正常，不在限制范围）
+if is_use_cloud_image && [ "$cn_mirror" = mirrors.ustc.edu.cn ]; then
+    error_and_exit "中科大镜像不支持云镜像下载（随机返回 403），请换一个镜像或去掉 --mirror"
+fi
+
 # 检查内存
 # 会用到 wmic，因此要在设置国内 confhome 后使用
 check_ram
@@ -5058,7 +6010,7 @@ check_ram
 # el7 x86_64 >=1g
 # el7 aarch64 >=1.5g
 # el8/9/fedora 任何架构 >=2g
-if is_netboot_xyz ||
+if is_netboot_xyz || [ "$distro" = "talos" ] ||
     { ! is_use_cloud_image && {
         [ "$distro" = "alpine" ] || is_distro_like_debian ||
             { is_distro_like_redhat && [ $releasever -eq 7 ] && [ $ram_size -ge 1024 ] && [ $basearch = "x86_64" ]; } ||
@@ -5074,7 +6026,7 @@ else
 fi
 
 # 有的机器开启了 kexec，例如腾讯云轻量 debian，要禁用
-if [ -f /etc/default/kexec ]; then
+if [ -f /etc/default/kexec ] && ! is_use_kexec; then
     sed -i 's/LOAD_KEXEC=true/LOAD_KEXEC=false/' /etc/default/kexec
 fi
 
@@ -5111,15 +6063,18 @@ if [ "$nextos_distro" = alpine ] || is_distro_like_debian "$nextos_distro"; then
     mod_initrd
 fi
 
+# web 路径
+if is_need_web_viewer; then
+    web_path="/$(tr -dc "A-Za-z0-9" </dev/urandom | head -c8)"
+fi
+
 # 将内核/netboot.xyz.lkrn 放到正确的位置
 if false && is_need_boot_vmlinuz; then
     if is_in_windows; then
-        cp -f /reinstall-vmlinuz /cygdrive/$c/
-        is_have_initrd && cp -f /reinstall-initrd /cygdrive/$c/
+        cp_boot_files_to_dir /cygdrive/$c/
     else
         if is_os_in_btrfs && is_os_in_subvol; then
-            cp_to_btrfs_root /reinstall-vmlinuz
-            is_have_initrd && cp_to_btrfs_root /reinstall-initrd
+            cp_boot_files_to_btrfs_root
         fi
     fi
 fi
@@ -5133,7 +6088,7 @@ if is_need_boot_vmlinuz; then
         # linux efi 使用外部 grub，因为
         # 1. 原系统 grub 可能没有去除 aarch64 内核 magic number 校验
         # 2. 原系统可能不是用 grub
-        if is_efi; then
+        if is_efi && ! is_use_kexec; then
             install_grub_linux_efi
         fi
     fi
@@ -5147,6 +6102,12 @@ if is_need_boot_vmlinuz; then
         # 把内核文件放在 extlinux.conf 所在的目录
         if is_use_local_extlinux && is_boot_in_separate_partition; then
             dir=
+
+        # limine + 单独的 boot/limine 分区
+        # 把内核文件放在boot/limine 分区根目录
+        elif is_use_local_limine && is_boot_in_separate_partition; then
+            dir=/
+
         else
             # 获取当前系统根目录在 btrfs 中的绝对路径
             if is_os_in_btrfs; then
@@ -5167,9 +6128,15 @@ if is_need_boot_vmlinuz; then
     firmware=${dir}reinstall-firmware
 
     # 设置 linux initrd 命令
-    if is_use_local_extlinux; then
+    linux_cmd=
+    initrd_cmd=
+    if is_use_kexec; then
+        : # 用不着
+    elif is_use_local_extlinux; then
         linux_cmd=LINUX
         initrd_cmd=INITRD
+    elif is_use_local_limine; then
+        : # 用不着
     else
         if is_netboot_xyz; then
             linux_cmd=linux16
@@ -5182,7 +6149,9 @@ if is_need_boot_vmlinuz; then
 
     # 设置 cmdlind initrds
     if ! is_netboot_xyz; then
-        find_main_disk
+        if ! [ "$distro" = talos ]; then
+            find_main_disk
+        fi
         build_cmdline
 
         initrds="$initrd"
@@ -5191,7 +6160,28 @@ if is_need_boot_vmlinuz; then
         fi
     fi
 
-    if is_use_local_extlinux; then
+    if is_use_kexec; then
+        if [ "$(cat /proc/sys/kernel/kexec_load_disabled 2>/dev/null)" = 1 ]; then
+            error_and_exit "kexec is disabled. See /proc/sys/kernel/kexec_load_disabled"
+        fi
+
+        install_pkg kexec
+
+        set -- -l "$vmlinuz"
+        for initrd in $initrds; do
+            set -- "$@" --initrd "$initrd"
+        done
+        if [ -n "$cmdline" ]; then
+            set -- "$@" --command-line "$cmdline"
+        fi
+
+        info "Executing kexec"
+        (
+            set -x
+            kexec "$@"
+        )
+
+    elif is_use_local_extlinux; then
         info extlinux
         echo "$target_cfg"
         extlinux_dir="$(dirname "$target_cfg")"
@@ -5217,11 +6207,35 @@ EOF
         # 复制文件到 extlinux 工作目录
         if is_boot_in_separate_partition; then
             info "copying files to $extlinux_dir"
-            is_have_initrd && cp -f /reinstall-initrd $extlinux_dir
-            is_use_firmware && cp -f /reinstall-firmware $extlinux_dir
-            # 放最后，防止前两条返回非 0 而报错
-            cp -f /reinstall-vmlinuz $extlinux_dir
+            cp_boot_files_to_dir "$extlinux_dir"
         fi
+
+    elif is_use_local_limine; then
+        info limine
+        echo "$target_cfg"
+
+        # 添加条目
+        del_empty_lines <<EOF | tee -a "$target_cfg"
+$BOOT_ENTEY_START_MARK
+/$(get_entry_name)
+    protocol: linux
+    path: boot():$vmlinuz
+    $([ -n "$cmdline" ] && echo "cmdline: $cmdline")
+$(for initrd in $initrds; do echo "    module_path: boot():$initrd"; done)
+$BOOT_ENTEY_END_MARK
+EOF
+
+        # 设置默认
+        sed -i "/^default_entry:/d" "$target_cfg"
+        echo "default_entry: $(get_entry_name)" | insert_into_file "$target_cfg" head
+
+        # 复制文件到 boot/limine 分区根目录
+        if is_boot_in_separate_partition; then
+            root_dir_of_boot_part=$(get_root_of_mount_point_for_path "$target_cfg")
+            info "copying files to $root_dir_of_boot_part"
+            cp_boot_files_to_dir "$root_dir_of_boot_part"
+        fi
+
     else
         # cloudcone 从光驱的 grub 启动，再加载硬盘的 grub.cfg
         # menuentry "Grub 2" --id grub2 {
@@ -5301,7 +6315,7 @@ ssh_port=${ssh_port:-22}
 rdp_port=${rdp_port:-3389}
 web_port=${web_port:-80}
 
-if [ "$distro" = netboot.xyz ]; then
+if [ "$distro" = netboot.xyz ] || [ "$distro" = talos ]; then
     :
 elif [ "$distro" = alpine ] && [ "$hold" = 1 ]; then
     info "Alpine Live OS"
@@ -5314,65 +6328,48 @@ elif [ "$distro" = alpine ] && [ "$hold" = 1 ]; then
     echo "SSH Port: $ssh_port"
 
 elif [ "$distro" = fnos ]; then
-    info "While Install (View Logs)"
-    echo "Username: $username"
+    echo "Username: $username (During installation only)"
     if [ -n "$ssh_keys" ]; then
-        echo "Public Key: $ssh_keys"
+        echo "Public Key: $ssh_keys (During installation only)"
     else
-        echo "Password: $password"
+        echo "Password: $password (During installation only)"
     fi
-    echo "SSH Port: $ssh_port"
-    echo "WEB Port: $web_port"
+    echo "SSH Port: $ssh_port (During installation only)"
+    echo "WEB: $(get_http_log_url) (During installation only)"
 
-    info "After Install"
-
-    echo "安装后不会开启 SSH 服务。"
-    echo "你需要尽快到 http://IP:5666 配置账号密码。"
     echo
-    echo "SSH Service is disabled after installation."
-    echo "You need to config the username and password on http://IP:5666 as soon as possible."
+    show_fnos_tips
 
 elif [ "$distro" = windows ]; then
-    info "While Install (View Logs)"
-    echo "Username: $username"
-    echo "Password: $password"
-    echo "SSH Port: $ssh_port"
-    echo "WEB Port: $web_port"
-
-    info "After Install"
     if is_administrator_username "$username"; then
-        echo "Username: $username (Depends on Windows iso's language)"
+        echo "Username: $username (Might vary on Windows, depends on system language)"
     else
         echo "Username: $username"
     fi
     echo "Password: $password"
     echo "RDP Port: $rdp_port"
+    echo "SSH Port: $ssh_port (During installation only)"
+    echo "WEB: $(get_http_log_url) (During installation only)"
 
 elif [ "$distro" = dd ]; then
-    info "While Install (View Logs)"
-    echo "Username: $username"
+    echo "Username: $username (During installation only)"
     if [ -n "$ssh_keys" ]; then
-        echo "Public Key: $ssh_keys"
+        echo "Public Key: $ssh_keys (During installation only)"
     else
-        echo "Password: $password"
+        echo "Password: $password (During installation only)"
     fi
-    echo "SSH Port: $ssh_port"
-    echo "WEB Port: $web_port"
+    echo "SSH Port: $ssh_port (During installation only)"
+    echo "WEB: $(get_http_log_url) (During installation only)"
 
-    info "After Install"
     if [ -n "$cloud_data" ]; then
         echo "Cloud Data: $cloud_data"
         echo "Cloud Data Files: $cloud_data_files"
     else
-        echo "Username: [Depends on image]"
-        echo "Public Key: [Depends on image]"
-        echo "Password: [Depends on image]"
-        echo "SSH Port: [Depends on image]"
+        echo
+        show_dd_tips
     fi
-
 else
     # 普通 linux
-    info "While Install (View Logs)"
     echo "Username: $username"
     if [ -n "$ssh_keys" ]; then
         echo "Public Key: $ssh_keys"
@@ -5380,16 +6377,16 @@ else
         echo "Password: $password"
     fi
     echo "SSH Port: $ssh_port"
-    echo "WEB Port: $web_port"
-
-    info "After Install"
-    echo "Username: $username"
-    if [ -n "$ssh_keys" ]; then
-        echo "Public Key: $ssh_keys"
-    else
-        echo "Password: $password"
+    if [ -n "$hostname" ]; then
+        echo "Hostname: $hostname"
     fi
-    echo "SSH Port: $ssh_port"
+    if [ -n "$dns" ]; then
+        echo "DNS: $(echo $dns | tr ' ' ',')"
+    fi
+    if [ -n "$mirror_custom" ]; then
+        echo "Mirror: $cn_mirror"
+    fi
+    echo "WEB: $(get_http_log_url) (During installation only)"
 fi
 
 if is_in_windows; then
@@ -5398,29 +6395,60 @@ if is_in_windows; then
     echo 'shutdown /r /t 0'
 fi
 
+if is_use_kexec; then
+    method_cn='运行 "kexec -e" '
+    method_en='Run "kexec -e" '
+else
+    method_cn='重启'
+    method_en='Reboot '
+fi
+
 echo
 if [ "$distro" = netboot.xyz ]; then
-    echo '重启后进入 netboot.xyz。'
-    echo "或者现在运行 \"$reinstall_____ reset\" 以清除该引导项。"
-    echo
-    echo 'Reboot to start netboot.xyz.'
-    echo "Or run \"$reinstall_____ reset\" now to clear this boot entry."
-    echo
+    warn false '********** 警告 Warning **********'
+    warn false "${method_cn}后会进入 netboot.xyz。"
+    warn false "如果要取消进入，请在重启前运行 \"$reinstall_____ reset\"。"
+    warn false
+    warn false "${method_en}will start netboot.xyz."
+    warn false "If you want to cancel entering, run \"$reinstall_____ reset\" before reboot."
+    warn false '**********************************'
+
+elif [ "$distro" = talos ]; then
+    warn false '********** 警告 Warning **********'
+    warn false "${method_cn}后会进入 Talos 维护模式，任何人都可连接，因此你需要尽快使用 \"talosctl\" 等工具连接并初始化系统"
+    warn false "如果要取消进入，请在重启前运行 \"$reinstall_____ reset\"。"
+    warn false
+    warn false "${method_en}will start Talos Maintenance Mode. Anyone can connect. So you need to connect and initialize the system using tools like \"talosctl\" as soon as possible."
+    warn false "If you want to cancel entering, run \"$reinstall_____ reset\" before reboot."
+    warn false '**********************************'
 
 elif [ "$distro" = alpine ] && [ "$hold" = 1 ]; then
-    echo '重启后进入 Alpine Live OS。'
-    echo "或者现在运行 \"$reinstall_____ reset\" 以清除该引导项。"
-    echo
-    echo 'Reboot to start Alpine Live OS.'
-    echo "Or run \"$reinstall_____ reset\" now to clear this boot entry."
-    echo
+    warn false '********** 警告 Warning **********'
+    warn false "${method_cn}后会进入 Alpine Live OS。"
+    warn false "如果要取消进入，请在重启前运行 \"$reinstall_____ reset\"。"
+    warn false
+    warn false "${method_en}will start Alpine Live OS."
+    warn false "If you want to cancel entering, run \"$reinstall_____ reset\" before reboot."
+    warn false '**********************************'
+
+elif [ "$hold" = 1 ]; then
+    warn false '********** 警告 Warning **********'
+    warn false "${method_cn}后会进入安装环境，不会自动重装。"
+    warn false "如果要取消进入，请在重启前运行 \"$reinstall_____ reset\"。"
+    warn false
+    warn false "${method_en}will start the installation environment, will not automatically reinstall."
+    warn false "If you want to cancel entering, run \"$reinstall_____ reset\" before reboot."
+    warn false '**********************************'
+
 else
-    warn false '警告：重装会清除主硬盘的所有数据，包括所有分区！'
-    echo '重启后开始重装。'
-    echo "或者现在运行 \"$reinstall_____ reset\" 以取消重装。"
-    echo
-    warn false 'Warning: Reinstalling will erase all data on the main disk, including all partitions!'
-    echo 'Reboot to start the reinstallation.'
-    echo "Or run \"$reinstall_____ reset\" now to cancel the reinstallation."
+    warn false '********** 警告 Warning **********'
+    warn false "${method_cn}后会自动开始重装。"
+    warn false '这将清除主硬盘的所有数据，包括所有分区！！！'
+    warn false "如果要取消重装，请在重启前运行 \"$reinstall_____ reset\"。"
+    warn false
+    warn false "${method_en}will start the automatic reinstallation."
+    warn false 'THIS WILL ERASE ALL DATA ON THE MAIN DISK, INCLUDING ALL PARTITIONS!!!'
+    warn false "If you want to cancel the reinstallation, run \"$reinstall_____ reset\" before reboot."
+    warn false '**********************************'
 fi
 echo
