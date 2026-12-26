@@ -140,7 +140,7 @@ call :check_cygwin_installed || (
 
     rem 下载 Cygwin
     if not exist setup-!CygwinArch!.exe (
-        call :download http://www.cygwin.com/setup-!CygwinArch!.exe %~dp0setup-!CygwinArch!.exe || goto :download_failed
+        call :download https://www.cygwin.com/setup-!CygwinArch!.exe %~dp0setup-!CygwinArch!.exe || goto :download_failed
     )
 
     rem 少于 1M 视为无效
