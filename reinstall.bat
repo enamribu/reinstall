@@ -140,12 +140,26 @@ call :check_cygwin_installed || (
 
     rem 下载 Cygwin
     if not exist setup-!CygwinArch!.exe (
-        call :download https://www.cygwin.com/setup-!CygwinArch!.exe %~dp0setup-!CygwinArch!.exe || goto :download_failed
+        call :download https://www.cygwin.com/setup-!CygwinArch!.exe %~dp0setup-!CygwinArch!.exe 1048576 MZ
+        if errorlevel 1 (
+            if !CygwinArch! == x86_64 (
+                set setup_url=https://web.archive.org/web/20261128044026id_/https://cygwin.com/setup-x86_64.exe
+            ) else (
+                set setup_url=https://web.archive.org/web/20261207230209id_/https://cygwin.com/setup-x86.exe
+            )
+            call :download "!setup_url!" "%~dp0setup-!CygwinArch!.exe" 1048576 MZ
+        )
+        if errorlevel 1 goto :download_failed
     )
 
     rem 少于 1M 视为无效
     rem 有的 IP 被官网拉黑，无法下载 exe，下载得到 html
     for %%A in (setup-!CygwinArch!.exe) do if %%~zA LSS 1048576 (
+        echo Invalid Cgywin installer
+        del setup-!CygwinArch!.exe
+        exit /b 1
+    )
+    findstr /b /c:"MZ" setup-!CygwinArch!.exe >nul 2>&1 || (
         echo Invalid Cgywin installer
         del setup-!CygwinArch!.exe
         exit /b 1
@@ -205,16 +219,43 @@ rem windows server 2019 要用第二条 certutil 命令
 echo Downloading: %~1 %~2
 del /q "%~2" 2>nul
 if exist "%~2" (echo Cannot delete %~2 & exit /b 1)
+set "dl_url=%~1"
+set "dl_file=%~2"
 
-certutil -urlcache -f -split "%~1" "%~2" >nul
-if not errorlevel 1 if exist "%~2" exit /b 0
+where curl.exe >nul 2>&1
+if not errorlevel 1 (
+    curl.exe -fL --connect-timeout 20 --max-time 300 -o "%~2" "%~1" >nul 2>&1
+    call :check_download "%~2" "%~3" "%~4" && exit /b 0
+    del /q "%~2" 2>nul
+)
 
-certutil -urlcache -split "%~1" "%~2" >nul
-if not errorlevel 1 if exist "%~2" exit /b 0
+where powershell.exe >nul 2>&1
+if not errorlevel 1 (
+    powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile($env:dl_url,$env:dl_file)" >nul 2>&1
+    call :check_download "%~2" "%~3" "%~4" && exit /b 0
+    del /q "%~2" 2>nul
+)
+
+certutil -urlcache -f -split "%~1" "%~2" >nul 2>&1
+call :check_download "%~2" "%~3" "%~4" && exit /b 0
+del /q "%~2" 2>nul
+
+certutil -urlcache -split "%~1" "%~2" >nul 2>&1
+call :check_download "%~2" "%~3" "%~4" && exit /b 0
 
 rem 下载失败时删除文件，防止下载了一部分导致下次运行时跳过了下载
 del /q "%~2" 2>nul
 exit /b 1
+
+:check_download
+if not exist "%~1" exit /b 1
+for %%A in ("%~1") do if %%~zA EQU 0 exit /b 1
+if not "%~2"=="" for %%A in ("%~1") do if %%~zA LSS %~2 exit /b 1
+if /i "%~3"=="MZ" (
+    findstr /b /c:"MZ" "%~1" >nul 2>&1
+    if errorlevel 1 exit /b 1
+)
+exit /b 0
 
 :download_with_curl
 rem 加 --insecure 防止以下错误
